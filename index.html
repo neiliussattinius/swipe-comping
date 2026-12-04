@@ -76,6 +76,17 @@
     .tidyFoot { display: flex; gap: 8px; margin-top: 6px; }
     .tidyFoot #tidyGo { background: #F7C449; color: #000; border: 0; padding: 3px 10px; }
     .tidyFoot #tidyGo:disabled { opacity: 0.4; cursor: default; }
+    /* Red arrows at the Tidy button when it has something new (see showTidyArrows in main.js). */
+    #tidyArrows { position: fixed; inset: 0; pointer-events: none; z-index: 35; }
+    #tidyArrows[hidden] { display: none; }
+    .tidyArrow { position: absolute; width: 28px; height: 51px; transform-origin: 14px 0; filter: drop-shadow(0 2px 3px rgba(0,0,0,0.6)); }
+    .tidyArrow[data-side="l"] { transform: rotate(35deg); }
+    .tidyArrow[data-side="r"] { transform: rotate(-35deg); }
+    #tidyArrows.go { animation: tidyFade 6s linear forwards; }
+    #tidyArrows.go .tidyArrow > div { animation: tidyPoke 0.7s ease-in-out infinite; }
+    @keyframes tidyPoke { 0%, 100% { transform: translateY(9px); } 50% { transform: translateY(0); } }
+    @keyframes tidyFade { 0%, 85% { opacity: 1; } 100% { opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) { #tidyArrows.go .tidyArrow > div { animation: none; } }
   </style>
 </head>
 <body>

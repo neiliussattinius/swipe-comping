@@ -1349,3 +1349,157 @@ describe("the page's own comp clips, placed a hair off by LUNA", () => {
     expect(L.foreignClips(session, lane, track).map((c) => c.start.value)).toEqual([5 * BAR]);
   });
 });
+
+describe('progress while a comp change is made', () => {
+  const ids = (lane) => new Set(lane.clips.items.map((c) => c.id));
+  const changed = (a, b) => ({ out: [...a].filter((x) => !b.has(x)).length, in: [...b].filter((x) => !a.has(x)).length });
+
+  it('counts the clips a change takes off and puts on, as it makes them', async () => {
+    const { engine, session, track, lanes } = await sessionWithTakes();
+    const [A, B, C] = lanes;
+    const comp = await L.ensureCompLane(session, track);
+    await engine.settled();
+    const build = async (list) => {
+      await comp.clips.load();
+      const before = ids(comp);
+      const plans = [];
+      const ops = { out: 0, in: 0 };
+      await L.buildComp(session, track, comp, list, { fadeMs: 10, onPlan: (c) => plans.push(c), onOp: (k) => ops[k]++ });
+      await engine.settled();
+      await comp.clips.load();
+      return { plans, ops, made: changed(before, ids(comp)) };
+    };
+    let list = L.applySwipe(L.applySwipe([], A.id, 0, 4 * BAR), B.id, 4 * BAR, 8 * BAR);
+    let r = await build(list);
+    expect(r.plans).toEqual([[{ out: 0, in: 2 }]]);
+    expect(r.made).toEqual({ out: 0, in: 2 });
+    expect(r.ops).toEqual({ out: 0, in: 2 });
+    // A swipe over bars 5 to 8: the first clip stays.
+    list = L.applySwipe(list, C.id, 4 * BAR, 8 * BAR);
+    r = await build(list);
+    expect(r.plans).toEqual([[{ out: 1, in: 1 }]]);
+    expect(r.made).toEqual({ out: 1, in: 1 });
+    expect(r.ops).toEqual({ out: 1, in: 1 });
+    // Clear comp.
+    r = await build([]);
+    expect(r.plans).toEqual([[{ out: 2, in: 0 }]]);
+    expect(r.made).toEqual({ out: 2, in: 0 });
+    expect(r.ops).toEqual({ out: 2, in: 0 });
+    expect(comp.clips.items).toHaveLength(0);
+  });
+
+  it('counts every track of a group, and a fault in what is shown does not stop the change', async () => {
+    const { engine, session, di, amp } = await groupSession();
+    const diComp = await L.ensureCompLane(session, di);
+    const map = L.matchTakes(session, di, amp);
+    const [d1, d2] = L.takesOf(session, di).filter((p) => p !== diComp);
+    const list = L.applySwipe(L.applySwipe([], d1.id, 0, 4 * BAR), d2.id, 4 * BAR, 8 * BAR);
+    const plans = [];
+    const ops = { out: 0, in: 0 };
+    const lanes = await L.buildGroupComp(session, di, diComp, [{ track: amp, lane: undefined, map }], list, { onPlan: (c) => plans.push(c), onOp: (k) => ops[k]++ });
+    await engine.settled();
+    expect(plans).toEqual([[{ out: 0, in: 2 }, { out: 0, in: 2 }]]);
+    expect(ops).toEqual({ out: 0, in: 4 });
+    // Clearing both, with an onPlan that throws: the change is made all the same.
+    await L.buildGroupComp(session, di, diComp, [{ track: amp, lane: lanes[1], map }], [], { onPlan: () => { throw new Error('display fault'); } });
+    await engine.settled();
+    for (const lane of lanes) {
+      await lane.clips.load();
+      expect(lane.clips.items).toHaveLength(0);
+    }
+  });
+
+  it('estimates the time from the clips, and never fills the bar before LUNA answers', () => {
+    const one = L.changeEstimate([{ out: 13, in: 13 }]);
+    expect(one.ops).toBe(26);
+    const total = (e) => e.body + e.save;
+    expect(total(L.changeEstimate(Array.from({ length: 8 }, () => ({ out: 2, in: 2 }))))).toBeLessThan(1);   // a group swipe: measured 0.35 s
+    const clear = L.changeEstimate(Array.from({ length: 8 }, () => ({ out: 25, in: 0 })));   // measured 0.16 s
+    expect(total(clear)).toBeLessThan(1);
+    expect(clear.out).toBe(200);
+    // While the page takes clips off: by count, up to the body's share.
+    const half = L.changeProgress(clear, { out: 100 });
+    expect(half.share).toBeCloseTo(0.5 * clear.body / (clear.body + clear.save), 5);
+    expect(half.left).toBeCloseTo(clear.body / 2 + clear.save, 5);
+    // While LUNA ends it: by time, slower near the end, past the estimate still short of full.
+    let last = 0;
+    for (const s of [0, clear.save * 0.3, clear.save * 0.6, clear.save * 0.99, clear.save * 1.01, clear.save * 2, clear.save * 10]) {
+      const p = L.changeProgress(clear, { saving: true, bodyS: clear.body, savingS: s });
+      expect(p.share).toBeGreaterThanOrEqual(last);
+      expect(p.share).toBeLessThan(1);
+      if (s < clear.save) expect(p.left).toBeCloseTo(clear.save - s, 5);
+      else expect(p.left).toBeUndefined();
+      last = p.share;
+    }
+  });
+
+  it('drops a click made under the box that LUNA hands over after it, and nothing else', () => {
+    const at = { downAt: 60000, now: 60400, origin: 1.7e12 };
+    // Made during the change, 20 s before the box came down, handed over 0.4 s after: dropped.
+    expect(L.madeWhileCovered(40000, at)).toBe(true);
+    // Made after the box came down: a fresh click.
+    expect(L.madeWhileCovered(60100, at)).toBe(false);
+    // An engine stamping in epoch milliseconds is read on the same clock.
+    expect(L.madeWhileCovered(1.7e12 + 40000, at)).toBe(true);
+    expect(L.madeWhileCovered(1.7e12 + 60100, at)).toBe(false);
+    // No stamp, no box yet, or long after the box: never dropped.
+    expect(L.madeWhileCovered(0, at)).toBe(false);
+    expect(L.madeWhileCovered(40000, { ...at, downAt: -Infinity })).toBe(false);
+    expect(L.madeWhileCovered(40000, { ...at, now: 66000 })).toBe(false);
+    // A stamp from implausibly long ago (a clock that can't be trusted): not dropped.
+    expect(L.madeWhileCovered(1, { downAt: 900000, now: 900100 })).toBe(false);
+  });
+
+  it('shows the box for a Clear comp after 1.5 s; for a swipe or an undo only once it has taken long', () => {
+    expect(L.workBoxDue(0, { clearing: true })).toBe(false);
+    expect(L.workBoxDue(1.4, { clearing: true })).toBe(false);
+    expect(L.workBoxDue(1.5, { clearing: true })).toBe(true);
+    expect(L.workBoxDue(0)).toBe(false);
+    expect(L.workBoxDue(7.5)).toBe(false);
+    expect(L.workBoxDue(10)).toBe(true);
+  });
+});
+
+describe('the SDK mirror (indexStore)', () => {
+  it('mirrors what the SDK mirrors, forgets only the removed subtree, and leaves out warp markers', async () => {
+    const engine = new Luna.MockEngine();
+    engine.addSession('s', { name: 'Demo', tracks: ['Vox'], packageUid: 'pkg' });
+    const clip = (id, warps = 0) => {
+      engine.addNode(`/sessions/s/playlists/pl/clips/${id}`, { properties: { uid: id, start: 0, stop: 10 } });
+      engine.addNode(`/sessions/s/playlists/pl/clips/${id}/fades/f1`, { properties: { fade_type: 'fade_in' } });
+      for (let w = 0; w < warps; w++) engine.addNode(`/sessions/s/playlists/pl/clips/${id}/warps/${w}`, { properties: { start: w, source_start: w } });
+    };
+    engine.addNode('/sessions/s/playlists/pl', { properties: { name: 'Comp', track_uid: 'x' } });
+    clip('c1'); clip('c2', 5); clip('c10');
+    await engine.settled();
+    const plain = await Luna.connect({ port_: engine.port() });
+    const fast = await Luna.connect({ port_: engine.port() });
+    expect(L.indexStore(fast.store)).toBe(true);
+    expect(L.indexStore(fast.store)).toBe(true);   // once is enough; a second call changes nothing
+    const [a, b] = [await plain.session(), await fast.session()];
+    await Promise.all([a.ready(), b.ready()]);
+    const keys = (st, re = /./) => [...st.cells.keys()].filter((k) => re.test(k)).sort();
+    const marker = /\/warps\/[^/]/;
+    const same = () => {
+      expect(keys(b.client.store)).toEqual(keys(a.client.store).filter((k) => !marker.test(k)));
+      for (const m of ['childCells', 'loaded']) expect([...b.client.store[m].keys()].filter((k) => !marker.test(k)).sort()).toEqual([...a.client.store[m].keys()].filter((k) => !marker.test(k)).sort());
+    };
+    expect(keys(a.client.store, marker).length).toBeGreaterThan(0);   // the SDK holds the markers
+    expect(keys(b.client.store, marker)).toEqual([]);                 // the indexed store doesn't
+    same();
+    // A clip removed (its fades and markers with it), one added, one changed: the same either way,
+    // and nothing left under the removed clip (c1, not c10, whose path starts the same).
+    engine.removeNode('/sessions/s/playlists/pl/clips/c1');
+    clip('c3', 3);
+    engine.setValue('/sessions/s/playlists/pl/clips/c2', 'stop', 20);
+    await engine.settled();
+    await new Promise((r) => setTimeout(r, 20));
+    same();
+    expect(keys(b.client.store, /\/clips\/c1\//)).toEqual([]);
+    expect(keys(b.client.store, /\/clips\/c10\//).length).toBeGreaterThan(0);
+    expect(b.client.store.cell('/sessions/s/playlists/pl/clips/c2', 'stop').value).toBe(20);
+    expect(b.playlists.byId('pl').clips.items.map((c) => c.id).sort()).toEqual(['c10', 'c2', 'c3']);
+    // A store that isn't shaped as expected is left alone.
+    expect(L.indexStore({ cells: {} })).toBe(false);
+  });
+});

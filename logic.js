@@ -1299,9 +1299,198 @@ const AddOnLogic = {
     await AddOnLogic.loadTakes(session, segments);
     const state = await AddOnLogic.warpState(session, track, lane, segments);
     await AddOnLogic.prepareComp(session, track, lane);
+    AddOnLogic.tellPlan(options, [AddOnLogic.compCounts(session, track, lane, segments, { ...options, ...state })]);
     let n = 0;
-    await session.transaction('Swipe Comp', async () => { n = await AddOnLogic.writeComp(session, track, lane, segments, { ...options, ...state }); });
+    await session.transaction('Swipe Comp', async () => {
+      n = await AddOnLogic.writeComp(session, track, lane, segments, { ...options, ...state });
+      options.onStep?.(AddOnLogic.SAVING);
+    });
     return n;
+  },
+
+  /**
+   * Shown while LUNA ends a change. LUNA answers the end of a change only after about 1.3 s for each
+   * clip removed and not replaced (13 clips 17 s, an eight-track group's 104 clips 51 to 99 s); a
+   * swipe (one clip out, one in) takes about 0.6 s, the same across an eight-track group about 5 s.
+   */
+  SAVING: 'LUNA is saving the change (a big one can take a minute or two)...',
+
+  /** Hand `counts` to `options.onPlan`; what it shows must never stop the change itself. */
+  tellPlan(options, counts) {
+    try {
+      options.onPlan?.(counts);
+    } catch {
+      // The progress shown is a nicety: a fault there leaves the change to go ahead.
+    }
+  },
+
+  /**
+   * What writeComp works from, and which clips it keeps: `{ list, pieces, midi }`, and for audio
+   * `{ placedBefore, whole, keep, keptRecs }` (see writeComp). Reads only.
+   */
+  compPlan(session, track, lane, segments, { fadeMs = 10, full = false, warped, markers, legacy, left, refresh } = {}) {
+    const list = AddOnLogic.merge(segments);
+    const pieces = AddOnLogic.plan(session, list, warped, markers);
+    if (AddOnLogic.isMidiTrack(track)) return { list, pieces, midi: true };
+    const placedBefore = AddOnLogic.store(session).value(track.id, 'placed').value;
+    const lastFade = AddOnLogic.savedFadeMs(session, track);
+    const whole = full || !Array.isArray(placedBefore) || (lastFade !== undefined && lastFade !== fadeMs);
+    const keptRecs = new Map();
+    const keep = whole ? new Map() : AddOnLogic.reusableClips(lane, placedBefore, pieces, { legacy, left, refresh, recs: keptRecs });
+    return { list, pieces, placedBefore, whole, keep, keptRecs };
+  },
+
+  /** The sections of a MIDI comp that LUNA copies in (those with a piece of their take). */
+  midiSections(list, pieces) {
+    return list.filter((s) => pieces.some((p) => p.take === s.take && p.stopTick > s.start && p.startTick < s.stop));
+  },
+
+  /**
+   * How many clips a comp change takes off the comp (`out`) and puts on it (`in`), for the progress
+   * shown while it is made. Called with the options writeComp will be given.
+   */
+  compCounts(session, track, lane, segments, options = {}) {
+    const { list, pieces, midi, keep } = AddOnLogic.compPlan(session, track, lane, segments, options);
+    const items = lane?.clips.items ?? [];
+    if (midi) return { out: items.length, in: AddOnLogic.midiSections(list, pieces).length };
+    const kept = new Set(keep.values());
+    return { out: items.filter((c) => !kept.has(c)).length, in: pieces.length - keep.size };
+  },
+
+  /** Seconds each clip taken off ('out') or put on ('in') takes inside a change (see changeEstimate). */
+  OP_S: { out: 0.002, in: 0.015 },
+
+  /**
+   * Seconds a comp change is expected to take, from `counts` (`[{ out, in }]`, one per track).
+   * `body`, while the page takes clips off and puts them on; `save`, while LUNA ends the change.
+   * Measured 12/4 with the store indexed (indexStore) and clips taken off straight (deleteClips),
+   * on eight drum tracks with warped takes: a swipe (32 clips) 0.35 s, Clear comp (200 clips off)
+   * 0.16 s, LUNA ending either in under 30 ms. Before those two fixes the same swipe took 39 s,
+   * all of it the page's own copy of the session catching up. A guide, not a promise.
+   * `out`, `in` and `ops` are the clips in all.
+   */
+  changeEstimate(counts) {
+    let out = 0, put = 0;
+    for (const c of counts) { out += c.out; put += c.in; }
+    return { out, in: put, ops: out + put, body: 0.1 + AddOnLogic.OP_S.out * out + AddOnLogic.OP_S.in * put, save: 0.1 };
+  },
+
+  /**
+   * How far along a change is, for its progress bar: `{ share, left }`, `share` from 0 to 1 and
+   * `left` the seconds still expected (undefined once past the estimate). While the page takes clips
+   * off and puts them on (`saving` false) it counts them (`out` and `in` done, weighted by what each
+   * takes); once LUNA is ending the change it goes by the time since (`savingS`) against
+   * `est.save`, after the body as it took (`bodyS`). LUNA says nothing until it is done, so the bar
+   * slows as it nears the end, and past the estimate creeps on toward 98% without ever filling:
+   * only LUNA's answer ends it.
+   */
+  changeProgress(est, { out = 0, in: put = 0, saving = false, bodyS = 0, savingS = 0 } = {}) {
+    if (!saving) {
+      const { out: wo, in: wi } = AddOnLogic.OP_S;
+      const whole = wo * est.out + wi * est.in;
+      const done = whole > 0 ? Math.min(1, (wo * Math.min(out, est.out) + wi * Math.min(put, est.in)) / whole) : 0;
+      return { share: done * (est.body / (est.body + est.save)), left: Math.max(0, est.body * (1 - done)) + est.save };
+    }
+    const lead = bodyS / (bodyS + est.save);
+    const t = est.save > 0 ? savingS / est.save : 1;
+    const part = t < 1 ? 0.9 * t : 0.9 + 0.08 * (1 - 1 / t);
+    return { share: lead + (1 - lead) * part, left: t < 1 ? est.save - savingS : undefined };
+  },
+
+  /**
+   * Make the SDK's mirror of the session cheap to keep, on `store` (luna.store), before anything
+   * loads. Two changes, both inside the page:
+   *
+   * 1. The Store's `forget`, run for every node LUNA reports removed (a clip, a compiled clip, an
+   *    undo entry), scans every value it holds, five times over. A session with warped drum takes
+   *    holds a million or more (each comp clip copied from a warped take carries the take's whole
+   *    warp map), so each removal cost about half a second, a swipe across an eight-track group
+   *    several seconds, and a Clear comp minutes and gigabytes. Here the Store keeps an index of
+   *    which values sit under which node, and `forget` visits only the removed subtree.
+   * 2. With `skipWarpMarkers`, the markers under a clip's `warps` are left out of the mirror (the
+   *    page reads warps straight from LUNA when it needs them; see warpMarkers). They were most of
+   *    its size.
+   *
+   * Returns false, changing nothing, if the Store isn't shaped as expected.
+   */
+  indexStore(store, { skipWarpMarkers = true } = {}) {
+    if (!store || store.swipeIndexed) return !!store?.swipeIndexed;
+    const ok = store.cells instanceof Map && store.confirmed instanceof Map && store.childCells instanceof Map
+      && store.loaded instanceof Map && store.propertied instanceof Set
+      && ['forget', 'apply', 'applyEvent'].every((f) => typeof store[f] === 'function');
+    if (!ok) return false;
+    const kids = new Map();   // node path -> Set of child node paths
+    const keysOf = new Map(); // node path -> Set of its property keys (`${node}/${name}`), in cells and confirmed
+    const parentOf = (p) => { const i = p.lastIndexOf('/'); return i > 0 ? p.slice(0, i) : i === 0 && p.length > 1 ? '/' : undefined; };
+    const register = (n) => {
+      if (kids.has(n)) return;
+      kids.set(n, new Set());
+      const up = parentOf(n);
+      if (up !== undefined) { register(up); kids.get(up).add(n); }
+    };
+    const addKey = (k) => {
+      const n = parentOf(k);
+      if (n === undefined) return;
+      register(n);
+      let s = keysOf.get(n);
+      if (!s) keysOf.set(n, (s = new Set()));
+      s.add(k);
+    };
+    class KeyMap extends Map { set(k, v) { if (!this.has(k)) addKey(k); return super.set(k, v); } }
+    class NodeMap extends Map { set(k, v) { if (!this.has(k)) register(k); return super.set(k, v); } }
+    class NodeSet extends Set { add(k) { if (!this.has(k)) register(k); return super.add(k); } }
+    store.cells = new KeyMap(store.cells);
+    store.confirmed = new KeyMap(store.confirmed);
+    store.childCells = new NodeMap(store.childCells);
+    store.loaded = new NodeMap(store.loaded);
+    store.propertied = new NodeSet(store.propertied);
+    store.forget = function forget(nodePath) {
+      const stack = [nodePath];
+      while (stack.length) {
+        const n = stack.pop();
+        const ks = keysOf.get(n);
+        if (ks) { for (const k of ks) { this.cells.delete(k); this.confirmed.delete(k); } keysOf.delete(n); }
+        this.childCells.delete(n); this.loaded.delete(n); this.propertied.delete(n);
+        const c = kids.get(n);
+        if (c) { for (const x of c) stack.push(x); kids.delete(n); }
+      }
+      const up = parentOf(nodePath);
+      if (up !== undefined) kids.get(up)?.delete(nodePath);
+    };
+    if (skipWarpMarkers) {
+      const marker = /\/clips\/[^/]+\/warps\/[^/]/;
+      const apply = store.apply, applyEvent = store.applyEvent;
+      store.apply = function (path, ...rest) { if (!marker.test(path)) return apply.call(this, path, ...rest); };
+      store.applyEvent = function (event) { if (!marker.test(event?.path ?? '')) return applyEvent.call(this, event); };
+    }
+    store.swipeIndexed = true;
+    return true;
+  },
+
+  /**
+   * Whether the box over a change in LUNA should show its card yet, `elapsedS` seconds in. The page
+   * is covered either way, so clicks wait; this only decides whether the person sees the card. A
+   * Clear comp shows it once it has taken 1.5 s; a swipe or any other comp edit, an undo or a redo,
+   * only once it has taken `longS` seconds. Both are usually done in well under a second.
+   */
+  workBoxDue(elapsedS, { clearing = false, longS = 10 } = {}) {
+    return elapsedS >= (clearing ? 1.5 : longS);
+  },
+
+  /**
+   * Whether a click or key reaching the page now was made while a box covered it. LUNA takes no
+   * mouse or keys while it ends a long change: what was clicked or typed meanwhile waits in LUNA
+   * and reaches the page all at once when LUNA is done, just after the box has come down. Each
+   * event carries the time it was made (`stamp`, its timeStamp), so one made before the box came
+   * down (`downAt`) is one made under it. `downAt` and `now` are on performance.now()'s clock;
+   * `origin` is performance.timeOrigin, for an engine that stamps events in epoch milliseconds.
+   * Only within `windowMs` of the box coming down, so an engine whose stamps can't be trusted
+   * loses at most that much input, and never for an event stamped implausibly long ago.
+   */
+  madeWhileCovered(stamp, { downAt, now, origin = 0, windowMs = 5000 } = {}) {
+    if (!stamp || !Number.isFinite(downAt) || !Number.isFinite(now)) return false;
+    const t = stamp > 1e11 ? stamp - origin : stamp;
+    return t < downAt && now - downAt <= windowMs && now - t <= 600000;
   },
 
   /**
@@ -1324,30 +1513,42 @@ const AddOnLogic = {
       await AddOnLogic.prepareComp(session, m.track, m.lane);
     }
     const raise = AddOnLogic.keepsOnTop(session, lead);
+    AddOnLogic.tellPlan(options, all.map((m) => AddOnLogic.compCounts(session, m.track, m.lane, m.list, { ...options, raise, ...m.state })));
     options.onStep?.('Building the comp...');
     await session.transaction('Swipe Comp', async () => {
       for (const m of all) await AddOnLogic.writeComp(session, m.track, m.lane, m.list, { ...options, raise, ...m.state });
+      options.onStep?.(AddOnLogic.SAVING);
     });
     return all.map((m) => m.lane);
   },
 
+  /**
+   * Take `clips` off `lane`, inside the caller's transaction. LUNA holds back a batch
+   * transaction's updates until it commits, so the SDK's clip.delete(), which waits to see each
+   * clip gone, waits 120 ms and re-reads the playlist for every clip (200 clips took 27 s).
+   * Here each delete goes straight to LUNA (a few ms), and the playlist is re-read once after.
+   */
+  async deleteClips(session, lane, clips, onOp) {
+    for (const c of clips) {
+      await session.client.raw.post(`${session.path}/delete_clip`, { session_uid: session.uid, uid: c.id });
+      onOp?.('out');
+    }
+    if (clips.length) await lane.clips.reload();
+  },
+
   /** The body of a comp change, inside the caller's transaction (see buildComp). */
-  async writeComp(session, track, lane, segments, { fadeMs = 10, full = false, raise, warped, markers, legacy, left, refresh } = {}) {
-    const list = AddOnLogic.merge(segments);
-    const pieces = AddOnLogic.plan(session, list, warped, markers);
-    if (AddOnLogic.isMidiTrack(track)) return AddOnLogic.writeMidiComp(session, track, lane, list, pieces, { raise });
+  async writeComp(session, track, lane, segments, options = {}) {
+    // `onOp` is told each clip taken off ('out') or put on ('in'), for the progress shown meanwhile.
+    const { fadeMs = 10, raise, legacy, onOp } = options;
+    const { list, pieces, midi, placedBefore, whole, keep, keptRecs } = AddOnLogic.compPlan(session, track, lane, segments, options);
+    if (midi) return AddOnLogic.writeMidiComp(session, track, lane, list, pieces, { raise, onOp });
     const store = AddOnLogic.store(session);
-    const placedBefore = store.value(track.id, 'placed').value;
-    const lastFade = AddOnLogic.savedFadeMs(session, track);
-    const whole = full || !Array.isArray(placedBefore) || (lastFade !== undefined && lastFade !== fadeMs);
-    const keptRecs = new Map();
-    const keep = whole ? new Map() : AddOnLogic.reusableClips(lane, placedBefore, pieces, { legacy, left, refresh, recs: keptRecs });
     const before = AddOnLogic.neighboursOf(placedBefore);
     {
       // Keep SwipeComp at the top of LUNA's list, unless the user chose to leave it where it is.
       if (raise ?? AddOnLogic.keepsOnTop(session, track)) await AddOnLogic.raiseComp(session, track, lane);
       const kept = new Set(keep.values());
-      for (const c of [...lane.clips.items]) if (!kept.has(c)) await c.delete();
+      await AddOnLogic.deleteClips(session, lane, lane.clips.items.filter((c) => !kept.has(c)), onOp);
       let placed = [];
       const ids = [], fresh = [], known = new Set([...keep.values()].map((c) => c.id));
       for (const [i, p] of pieces.entries()) {
@@ -1370,6 +1571,7 @@ const AddOnLogic = {
             sourceStartNs: p.sourceStartNs, sourceStopNs: p.sourceStopNs, name: p.name,
           });
         }
+        if (!keep.has(i)) onOp?.('in');
         ids.push(clip?.id);
         if (clip?.id) known.add(clip.id);
         fresh.push(!keep.has(i));
@@ -1415,13 +1617,13 @@ const AddOnLogic = {
    * fades to keep), with no crossfades: LUNA fades audio clips only. LUNA makes the clips, so
    * their ids are not known here; the record keeps their spans instead (see foreignClips).
    */
-  async writeMidiComp(session, track, lane, list, pieces, { raise } = {}) {
+  async writeMidiComp(session, track, lane, list, pieces, { raise, onOp } = {}) {
     const store = AddOnLogic.store(session);
     if (raise ?? AddOnLogic.keepsOnTop(session, track)) await AddOnLogic.raiseComp(session, track, lane);
-    for (const c of [...lane.clips.items]) await c.delete();
-    for (const s of list) {
-      if (!pieces.some((p) => p.take === s.take && p.stopTick > s.start && p.startTick < s.stop)) continue;
+    await AddOnLogic.deleteClips(session, lane, [...lane.clips.items], onOp);
+    for (const s of AddOnLogic.midiSections(list, pieces)) {
       await AddOnLogic.contextCommand(session, 'promote_takes', { context_type: 'main', playlist_uid: [s.take], start: s.start, stop: s.stop });
+      onOp?.('in');
     }
     await store.set(track.id, 'placed', pieces.map((p) => ({ id: null, start: p.startTick, stop: p.stopTick, take: p.take })), { undoable: true });
     await store.set(track.id, 'segments', list, { undoable: true });

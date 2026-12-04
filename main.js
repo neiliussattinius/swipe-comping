@@ -989,10 +989,14 @@ async function commit(next, opts = {}) {
     }
   }
   held = undefined;
+  const before = segments;   // the saved comp, to tell after a failure whether LUNA made the change
   busy = true;
   pending = next;
   $('scroller').classList.add('busy');
-  setStatus('Building the comp...', 'busy');
+  const step = (text) => { setStatus(text, 'busy'); workStep(text); };
+  startWork({ clearing: !next.length, tracks: members.length });   // covers the page until LUNA has answered (see workBox)
+  step(next.length ? 'Building the comp...' : 'Clearing the comp...');
+  const progress = { onStep: step, onPlan: planWork, onOp: workOp };
   schedulePaint();
   try {
     if (!compLane && !next.length) {
@@ -1000,12 +1004,12 @@ async function commit(next, opts = {}) {
     } else if (groupActive()) {
       // The same sections on every grouped track, each from its matching take: one undo step.
       if (!compLane) compLane = await L.ensureCompLane(session, track);
-      const lanes = await L.buildGroupComp(session, track, compLane, mates, next, { fadeMs: fadeMs(), refresh, onStep: (text) => setStatus(text, 'busy') });
+      const lanes = await L.buildGroupComp(session, track, compLane, mates, next, { fadeMs: fadeMs(), refresh, ...progress });
       mates.forEach((m, i) => { m.lane = lanes[i + 1]; });
       for (const t of [track, ...mates.map((m) => m.track)]) await L.setFadeMs(session, t, fadeMs());
     } else {
       if (!compLane) compLane = await L.ensureCompLane(session, track);
-      await L.buildComp(session, track, compLane, next, { fadeMs: fadeMs(), refresh });
+      await L.buildComp(session, track, compLane, next, { fadeMs: fadeMs(), refresh, ...progress });
       await L.setFadeMs(session, track, fadeMs());   // so the next visit keeps these seams' length
     }
     segments = L.savedSegments(session, track);
@@ -1013,9 +1017,21 @@ async function commit(next, opts = {}) {
     setStatus(summary());
   } catch (e) {
     trace('commit: failed:', e.message ?? e);
-    // LUNA rolled the change back, so the comp is as it was (a SwipeComp playlist made for it stays, empty, for next time).
-    setStatus(`Could not build the comp, so it is as it was. LUNA said: ${e.message ?? e}`, 'error');
+    const outcome = await afterFailure(forTrack, next, before);
+    trace('commit: after the failure, LUNA holds', outcome);
+    const said = e.message ?? String(e);
+    if (outcome === 'made') {
+      // LUNA finished the change after the page stopped waiting for its answer.
+      if (track === forTrack) segments = L.prune(L.savedSegments(session, track), takes.map((p) => p.id));
+      setStatus(`${summary()}. LUNA was slow to confirm the change, but it is made.`);
+    } else if (outcome === 'as it was') {
+      // LUNA rolled the change back (a SwipeComp playlist made for it stays, empty, for next time).
+      setStatus(`Could not build the comp, so it is as it was. LUNA said: ${said}`, 'error');
+    } else {
+      setStatus(`Could not tell whether LUNA made the change: check the comp in LUNA (Cmd+Z takes back one that was made). LUNA said: ${said}`, 'error');
+    }
   } finally {
+    stopWork();
     pending = undefined;
     busy = false;
     $('scroller').classList.remove('busy');
@@ -1025,6 +1041,29 @@ async function commit(next, opts = {}) {
     scheduleNotice();
     scheduleStale();
   }
+}
+
+/**
+ * After a comp change failed: what LUNA holds now, read afresh from LUNA rather than assumed.
+ * 'made' (the saved comp is the new one), 'as it was', or 'unknown'. A change can be made after
+ * the page has stopped waiting for its answer: on 11/25, before AddOnLogic.indexStore, the page's
+ * own copy of the session took so long to catch up that it gave up on a Clear comp, its cancel
+ * found nothing to cancel, and it said the comp was as it was when it had been cleared. LUNA
+ * answers in order, so this read comes back after the change and any cancel are both done.
+ */
+async function afterFailure(forTrack, next, before) {
+  if (!session || !forTrack) return 'unknown';
+  if (!(await connectedAgain())) return 'unknown';   // the failure may be LUNA cutting the connection
+  try {
+    await L.store(session).load();
+  } catch {
+    return 'unknown';
+  }
+  const ids = L.takesOf(session, forTrack).map((p) => p.id);
+  const saved = L.prune(L.savedSegments(session, forTrack), ids);
+  if (sameList(saved, L.prune(next, ids))) return 'made';
+  if (sameList(saved, before)) return 'as it was';
+  return 'unknown';
 }
 
 /** A comp built before clips were named gets its clips named after their takes (one undo step). */
@@ -1079,8 +1118,191 @@ function showPass(n, of, lane) {
   passBox.querySelector('[data-bar]').style.width = `${Math.round(((n - 1) / of) * 100)}%`;
   passBox.style.display = 'flex';
 }
-// While the box is up, keys wait too (Space would start playback mid-pass; Cmd+Z would undo).
-window.addEventListener('keydown', (e) => { if (passBox.style.display !== 'none') { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+// The box shown while a comp change is made. It covers the page from the moment the change starts
+// until LUNA has answered, so a click or a swipe made meanwhile does nothing (one that seemed to
+// take would be lost, and a click on the comp row would move the playhead behind the change).
+// The box itself shows only for a change taking a while (most finish in well under a second): a
+// swipe, even across a group, gets the cover but no box. Its bar counts the clips while the page
+// removes and places them, then goes by the time LUNA is expected to take to end the change, which
+// it answers only when all of it is done (see AddOnLogic.changeEstimate and changeProgress).
+const workBox = document.createElement('div');
+workBox.style.cssText = 'position:fixed;inset:0;z-index:41;display:none;align-items:center;justify-content:center;background:transparent;cursor:wait';
+workBox.innerHTML = `
+  <div data-card style="visibility:hidden;width:min(460px,calc(100vw - 32px));background:#262626;border:1px solid #444;border-radius:8px;padding:20px 22px;color:#ddd;font:13px/1.45 system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;box-shadow:0 10px 40px rgba(0,0,0,0.5)">
+    <div data-title style="font-size:15px;font-weight:600;color:#fff;margin-bottom:10px"></div>
+    <div data-what style="margin-bottom:8px;color:#eee;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
+    <div style="height:6px;background:#3a3a3a;border-radius:3px;overflow:hidden"><div data-bar style="height:100%;width:0;background:#ffb347;transition:width .25s linear"></div></div>
+    <div data-left style="color:#bbb;margin-top:8px;min-height:1.45em"></div>
+    <div style="color:#888;font-size:12px;margin-top:10px">Clicks, swipes and keys won't do anything until LUNA is done.</div>
+  </div>
+  <div data-strip style="position:fixed;top:0;left:0;right:0;height:3px;overflow:hidden;visibility:hidden"><div style="height:100%;width:30%;background:#ffb347;animation:swipeSweep 1.6s linear infinite"></div></div>`;
+document.body.append(workBox);
+// With no estimate (an undo, or before the change's clips are counted) the bar sweeps instead.
+document.head.append(Object.assign(document.createElement('style'), { textContent: '@keyframes swipeSweep { from { margin-left: -30%; } to { margin-left: 100%; } }' }));
+let work;   // the change in progress: { title, clearing, t0, est, out, in, saving, bodyS, savingT0, shown, line, timer }
+
+/**
+ * Cover the page for a change in LUNA: a comp change (`clearing`, the comp emptied, or building,
+ * on `tracks` tracks), or with `title` an undo or redo, which has no estimate.
+ */
+function startWork({ clearing = false, tracks = 1, title, line = '' } = {}) {
+  work = { clearing, t0: Date.now(), out: 0, in: 0, saving: false, shown: 0, line, timer: undefined };
+  work.title = title ?? `${clearing ? 'Clearing the comp' : 'Building the comp'}${tracks > 1 ? ` on ${tracks} tracks` : ''}`;
+  workBox.querySelector('[data-title]').textContent = work.title;
+  workBox.querySelector('[data-bar]').style.width = '0';
+  workBox.querySelector('[data-card]').style.visibility = 'hidden';
+  workBox.querySelector('[data-strip]').style.visibility = 'hidden';
+  workBox.style.background = 'transparent';
+  workBox.style.display = 'flex';
+  work.timer = setInterval(paintWork, 250);
+  paintWork();
+}
+
+/** What the change will do: `counts`, one `{ out, in }` per track (from AddOnLogic.compCounts). */
+function planWork(counts) {
+  if (!work) return;
+  work.est = L.changeEstimate(counts);
+  trace('work: plan', JSON.stringify(counts), 'estimate', JSON.stringify(work.est));
+  paintWork();
+}
+
+/** A clip taken off (`kind` 'out') or put on ('in'). */
+function workOp(kind) {
+  if (work) work[kind === 'out' ? 'out' : 'in']++;
+}
+
+/** A step of the change, in words (the same as the status line); L.SAVING marks LUNA ending it. */
+function workStep(text) {
+  if (!work) return;
+  if (text === L.SAVING && !work.saving) {
+    work.saving = true;
+    work.savingT0 = Date.now();
+    work.bodyS = (work.savingT0 - work.t0) / 1000;
+  }
+  work.line = text;
+  paintWork();
+}
+
+function stopWork() {
+  if (!work) return;
+  clearInterval(work.timer);
+  trace('work: done in', ((Date.now() - work.t0) / 1000).toFixed(1), 's', work.est ? `(estimated ${(work.est.body + work.est.save).toFixed(1)} s)` : '');
+  work = undefined;
+  workBox.style.display = 'none';
+  coverDown();
+}
+
+/** "1 min 20 s", "40 seconds". */
+function duration(s) {
+  const m = Math.floor(s / 60), sec = Math.round(s % 60);
+  return m ? `${m} min${sec ? ` ${sec} s` : ''}` : `${sec} seconds`;
+}
+
+/** "About 40 seconds left", rounded up to five seconds. */
+function timeLeft(s) {
+  return s < 8 ? 'A few seconds left' : `About ${duration(Math.ceil(s / 5) * 5)} left`;
+}
+
+function paintWork() {
+  if (!work) return;
+  const elapsed = (Date.now() - work.t0) / 1000;
+  const est = work.est;
+  // The box itself, only for a change that is taking a while: a Clear comp after 1.5 s, a swipe,
+  // an edit, an undo or a redo after 10 s (AddOnLogic.workBoxDue). Most finish well before.
+  const cardShown = workBox.querySelector('[data-card]').style.visibility !== 'hidden';
+  if (!cardShown && L.workBoxDue(elapsed, { clearing: work.clearing })) {
+    workBox.querySelector('[data-card]').style.visibility = 'visible';
+    workBox.style.background = 'rgba(0,0,0,0.55)';
+  }
+  // Without the box (a swipe), a thin moving line across the top of the page while LUNA works,
+  // after half a second so a quick one-track swipe doesn't flash it.
+  const strip = workBox.querySelector('[data-strip]').style;
+  const wantStrip = workBox.querySelector('[data-card]').style.visibility === 'hidden' && elapsed >= 0.5;
+  if ((strip.visibility === 'visible') !== wantStrip) strip.visibility = wantStrip ? 'visible' : 'hidden';
+  let what = work.line, left = '';
+  if (est) {
+    const p = L.changeProgress(est, { out: work.out, in: work.in, saving: work.saving, bodyS: work.bodyS, savingS: work.saving ? (Date.now() - work.savingT0) / 1000 : 0 });
+    work.shown = Math.max(work.shown, p.share);
+    if (!work.saving && est.ops) {
+      const n = Math.min(work.out + work.in, est.ops);
+      what = work.clearing ? `Taking clips off the comp: ${n} of ${est.ops}` : `Changing the comp's clips: ${n} of ${est.ops}`;
+    } else if (work.saving) {
+      what = 'LUNA is saving the change';
+    }
+    left = p.left === undefined
+      ? 'Longer than expected. Swipe Comping waits up to 3 minutes for LUNA.'
+      : timeLeft(p.left);
+  } else if (elapsed >= 3) {
+    left = `${duration(Math.floor(elapsed))} so far`;
+  }
+  workBox.querySelector('[data-what]').textContent = what;
+  workBox.querySelector('[data-left]').textContent = left;
+  const bar = workBox.querySelector('[data-bar]');
+  if (est) {
+    bar.style.animation = '';
+    bar.style.marginLeft = '0';
+    bar.style.width = `${(work.shown * 100).toFixed(1)}%`;
+  } else if (!bar.style.animation) {
+    bar.style.width = '30%';
+    bar.style.animation = 'swipeSweep 1.6s linear infinite';
+  }
+}
+
+/**
+ * Once LUNA is reachable again: LUNA cuts a connection that goes about 25 seconds without activity
+ * (seen 11/27 during a 103 s undo, before AddOnLogic.indexStore, when the page's own copy of the
+ * session kept it too busy to answer), and the page reconnects by itself. True when connected,
+ * false after `ms` without.
+ */
+function connectedAgain(ms = 180000) {
+  if (!luna || luna.status.value === 'connected') return Promise.resolve(!!luna);
+  return new Promise((resolve) => {
+    let off;
+    const timer = setTimeout(() => { off?.(); resolve(false); }, ms);
+    off = luna.status.onChange(() => {
+      if (luna.status.value !== 'connected') return;
+      clearTimeout(timer);
+      off?.();
+      resolve(true);
+    });
+  });
+}
+
+// While a box is up, keys do nothing either (Space would start playback mid-pass; Cmd+Z would undo).
+const boxUp = () => passBox.style.display !== 'none' || workBox.style.display !== 'none';
+window.addEventListener('keydown', (e) => { if (boxUp()) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+
+// Clicks and keys made under a box but handed over after it: while the page is busy, what is
+// clicked or typed meanwhile can reach it all at once when it is done, just after the box has come
+// down (11/27, before AddOnLogic.indexStore: a swipe made during a 28 s clear landed half a second
+// after it). So each click or key made before the box came down is dropped, by the time it
+// carries (see AddOnLogic.madeWhileCovered), with the rest of its click: a press made under the box
+// and let go after it does nothing either.
+let coverDownAt = -Infinity, lateClick = false, lateNoted = false;
+function coverDown() { coverDownAt = performance.now(); lateClick = false; lateNoted = false; }
+function dropIfLate(e) {
+  if (boxUp()) return;   // the box takes it
+  const now = performance.now();
+  let late = L.madeWhileCovered(e.timeStamp, { downAt: coverDownAt, now, origin: performance.timeOrigin });
+  const press = e.type === 'pointerdown' || e.type === 'mousedown';
+  if (press) lateClick = late;
+  else if (!e.type.startsWith('key')) late ||= lateClick;
+  if (e.type === 'click' || e.type === 'dblclick') lateClick = false;
+  if ((e.type === 'pointerdown' || e.type === 'keydown') && now - coverDownAt < 5000) {
+    trace('input after a box:', e.type, 'made', (now - e.timeStamp).toFixed(0), 'ms ago,', (now - coverDownAt).toFixed(0), 'ms after the box came down', late ? '(dropped)' : '');
+  }
+  if (!late) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const note = 'ignored what was clicked or typed while LUNA was busy', el = $('status');
+  if (!lateNoted && (e.type === 'pointerdown' || e.type === 'keydown') && !el.textContent.includes(note)) {
+    lateNoted = true;
+    setStatus(`${el.textContent} · ${note}`, el.className);
+  }
+}
+for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'contextmenu', 'keydown', 'keyup']) {
+  window.addEventListener(type, dropIfLate, true);
+}
 
 // ── warps: the heads-up, the warning, a comp behind its takes ─────────────────────────────
 // Say up front, once per track, what happens to warps when a track with
@@ -1251,6 +1473,7 @@ async function runWaveformPass() {
     setStatus(`Could not get every waveform: ${e.message ?? e}`, 'error');
   } finally {
     passBox.style.display = 'none';
+    coverDown();
     analyzing = false;
     if (mine) {
       busy = false;
@@ -1724,12 +1947,40 @@ async function undoOrRedo(redo) {
   if (busy) return;
   if (!(redo ? session.canRedo.value : session.canUndo.value)) return;
   const name = redo ? undoSteps.redo : undoSteps.undo;
-  trace(redo ? 'redo' : 'undo', `"${name}"`);
+  const step = name ? `"${name}"` : 'the last change';
+  trace(redo ? 'redo' : 'undo', step);
+  // A big undo can take a while (one took 103 s on 11/27, before AddOnLogic.indexStore), so the
+  // page is covered meanwhile, as for a comp change: a second Cmd+Z pressed because it seemed stuck
+  // would undo another step.
+  busy = true;
+  $('scroller').classList.add('busy');
+  paintUndo();
+  startWork({ title: `${redo ? 'Redoing' : 'Undoing'} ${step}`, line: `LUNA is ${redo ? 'redoing' : 'undoing'} it` });
+  const mark = () => luna.raw.get(`/sessions/${session.uid}/undo_uid`).then((v) => v?.value);
+  let before;
+  try { before = await mark(); } catch { before = undefined; }
   try {
     await (redo ? session.redo() : session.undo());
-    setStatus(`${redo ? 'Redid' : 'Undid'} ${name ? `"${name}"` : 'the last change'}`);
+    setStatus(`${redo ? 'Redid' : 'Undid'} ${step}`);
   } catch (e) {
-    setStatus(e.message ?? String(e), 'error');
+    // LUNA cuts the page's connection during a long undo and goes on with it: see what it holds.
+    trace(redo ? 'redo' : 'undo', 'failed:', e.message ?? e);
+    let after;
+    if (before !== undefined && await connectedAgain()) {
+      try { after = await mark(); } catch { after = undefined; }
+    }
+    if (after !== undefined && after !== before) setStatus(`${redo ? 'Redid' : 'Undid'} ${step}. LUNA was slow to confirm it, but it is done.`);
+    else setStatus(e.message ?? String(e), 'error');
+  } finally {
+    stopWork();
+    busy = false;
+    $('scroller').classList.remove('busy');
+    paintUndo();
+    if (rebindLater) await bindTrack(track?.id, false);
+    scheduleGather();
+    schedulePaint();
+    scheduleNotice();
+    scheduleStale();
   }
 }
 $('undo').onclick = () => void undoOrRedo(false);
@@ -1787,6 +2038,42 @@ const tinyMs = (a, b) => { const t = session.musical.timeline; return (t.seconds
 const extentOf = (id) => { const p = session.playlists.byId(id); return p ? L.extent([p]) : undefined; };
 const msText = (v) => (v < 10 ? `${v.toFixed(1)} ms` : `${Math.round(v)} ms`);
 const tidyRows = () => [...$('tidyList').querySelectorAll('.tidyRow')];
+// Red arrows under the Tidy button, angled in from either side and bouncing toward it, when a
+// tiny gap or scrap appears (more than were open on this track), so the button isn't missed.
+// They fade after 6 s and go at once on a click on Tidy; they take no clicks.
+const tidyArrows = document.createElement('div');
+tidyArrows.id = 'tidyArrows';
+tidyArrows.hidden = true;
+{
+  const arrow = '<svg width="28" height="51" viewBox="0 0 28 50"><path d="M14 1 L27 18 L18 18 L18 49 L10 49 L10 18 L1 18 Z" fill="#ff3b30" stroke="#5a0b07" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+  tidyArrows.innerHTML = `<div class="tidyArrow" data-side="l"><div>${arrow}</div></div><div class="tidyArrow" data-side="r"><div>${arrow}</div></div>`;
+}
+document.body.append(tidyArrows);
+let tidySeen = { track: undefined, open: 0 }, tidyArrowTimer;
+function placeTidyArrows() {
+  const r = $('tidy').getBoundingClientRect();
+  if (!r.width) { hideTidyArrows(); return; }
+  const [left, right] = tidyArrows.children;
+  left.style.left = `${r.left + r.width * 0.3 - 14}px`;
+  right.style.left = `${r.right - r.width * 0.3 - 14}px`;
+  left.style.top = right.style.top = `${r.bottom + 2}px`;
+}
+function showTidyArrows() {
+  tidyArrows.hidden = false;
+  placeTidyArrows();
+  if (tidyArrows.hidden) return;
+  tidyArrows.classList.remove('go');
+  void tidyArrows.offsetWidth;   // restart the bounce and the fade
+  tidyArrows.classList.add('go');
+  clearTimeout(tidyArrowTimer);
+  tidyArrowTimer = setTimeout(hideTidyArrows, 6000);
+}
+function hideTidyArrows() {
+  clearTimeout(tidyArrowTimer);
+  tidyArrows.hidden = true;
+  tidyArrows.classList.remove('go');
+}
+window.addEventListener('resize', () => { if (!tidyArrows.hidden) placeTidyArrows(); });
 function paintTidy() {
   tidyBits = session && track && session.musical.timeline.tempoLoaded ? L.tinyBits(current(), tinyMs) : [];
   const alone = track ? L.leftAlone(session, track) : new Set();
@@ -1795,6 +2082,12 @@ function paintTidy() {
   const label = open ? `Tidy (${open})` : 'Tidy';
   if (btn.textContent !== label) btn.textContent = label;
   btn.classList.toggle('quiet', !open);
+  // New ones to tidy (or a track opened with some waiting): point at the button.
+  if (track?.id !== tidySeen.track) tidySeen = { track: track?.id, open: 0 };
+  if (open > tidySeen.open && !tidyOpen) showTidyArrows();
+  else if (!open) hideTidyArrows();
+  tidySeen.open = open;
+  if (!tidyArrows.hidden) placeTidyArrows();
   if (!tidyBits.length) tidyOpen = false;
   $('tidyPanel').hidden = !tidyOpen;
   if (tidyOpen) fillTidyList(alone);
@@ -1866,7 +2159,7 @@ async function closeTidy(apply) {
   if (apply && choices.length) await commit(L.tidy(current(), choices));
   schedulePaint();
 }
-$('tidy').onclick = () => { tidyOpen = !tidyOpen; tidyShown = ''; schedulePaint(); };
+$('tidy').onclick = () => { hideTidyArrows(); tidyOpen = !tidyOpen; tidyShown = ''; schedulePaint(); };
 $('tidyGo').onclick = () => void closeTidy(true);
 $('tidyClose').onclick = () => void closeTidy(false);
 // Like the header's controls, the panel never keeps the keyboard focus (Space stays play / stop).
@@ -2043,7 +2336,14 @@ async function bindSession() {
 async function connect() {
   for (;;) {
     try {
-      luna = await Luna.connect();
+      // Three minutes for each answer, not the SDK's ten seconds, as a margin: a request given up on
+      // does not stop LUNA from finishing it. (The long waits once seen here were the page's own
+      // copy of the session catching up, not LUNA: see AddOnLogic.indexStore.)
+      luna = await Luna.connect({ requestTimeoutMs: 180000 });
+      // Before anything loads: keeps the SDK's copy of the session small and quick to update. With
+      // warped drum takes in a group, a swipe took 39 s and a Clear comp minutes and gigabytes
+      // without it; 3.7 s and 28 s with it.
+      if (!L.indexStore(luna.store)) trace('indexStore: the SDK store is not as expected; left as it is');
       break;
     } catch (e) {
       setStatus(e instanceof Luna.NotRunning ? 'Waiting for LUNA...' : e.message);
