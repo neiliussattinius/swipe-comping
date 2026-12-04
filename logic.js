@@ -489,7 +489,7 @@ const AddOnLogic = {
       for (const c of session.playlists.byId(id)?.clips.items ?? []) {
         if (c.clipType.value === 'midi') continue;
         const list = await AddOnLogic.warpMarkers(session, c, { fresh: true });
-        if (c.renderSourceUid.value || list.some((m) => m.moved)) { warped.add(c.id); markers.set(c.id, list); }
+        if (AddOnLogic.rendersStretch(session, c) || list.length) { warped.add(c.id); markers.set(c.id, list); }
       }
     }
     return { warped, markers };
@@ -719,20 +719,43 @@ const AddOnLogic = {
   },
 
   /**
-   * Whether LUNA has warped this clip: a warp marker under the clip's `warps` moved from where it
-   * was set (`start` no longer its `start_original`), or a rendering LUNA made of it. Measured on
-   * LUNA 3.1.2: a warp adds markers and a `render_source_uid`, but the rendering can later be
-   * dropped while the markers stay, and the clip's span and place in the recording never change,
-   * so the span check in foreignClips cannot see a warp. Reads LUNA.
+   * Whether a clip plays its recording at another speed than written: its length on the timeline
+   * and the length of recording it plays differ (a clip stretched whole). Tempo map times.
+   */
+  isStretched(session, clip) {
+    const t = session?.musical?.timeline;
+    const [a, b, s0, s1] = [clip?.start?.value, clip?.stop?.value, clip?.sourceStart?.value, clip?.sourceStop?.value];
+    if (typeof t?.seconds !== 'function' || ![a, b, s0, s1].every(Number.isFinite) || b <= a) return false;
+    const tl = t.seconds(b) - t.seconds(a), rec = (s1 - s0) / 1e9;
+    return tl > 0 && Math.abs(rec / tl - 1) > 1e-4;
+  },
+
+  /**
+   * Whether a rendering LUNA made of a clip comes from a warp or stretch: it has one
+   * (`render_source_uid`) and the clip is stretched. LUNA also renders clips for other reasons: a
+   * crossfade reaching past a clip's edge gives it one (measured 12/4: every crossfaded comp clip
+   * had a rendering, starting half a crossfade before the clip, with no warp markers and its
+   * lengths equal to eight places), so a rendering alone says nothing about warps.
+   */
+  rendersStretch(session, clip) {
+    return !!clip?.renderSourceUid?.value && AddOnLogic.isStretched(session, clip);
+  },
+
+  /**
+   * Whether LUNA has warped this clip: it has warp markers under its `warps` (moved or not: once a
+   * clip has markers LUNA plays it through its warping, and a marker just added is usually about to
+   * be dragged; seen 12/4, two markers added at transients on a take, not yet moved), or a
+   * rendering of it stretched whole (see rendersStretch). A rendering alone is not a warp: LUNA
+   * renders crossfaded clips too, with no markers. Measured on LUNA 3.1.2: a warp adds markers and
+   * a `render_source_uid`, but the rendering can later be dropped while the markers stay, and the
+   * clip's span and place in the recording never change, so the span check in foreignClips cannot
+   * see a warp. Reads LUNA.
    */
   async isWarped(session, clip) {
-    if (clip?.renderSourceUid?.value) return true;
+    if (AddOnLogic.rendersStretch(session, clip)) return true;
     try {
       const node = await session.client.raw.get(`${clip.path}/warps`, { levels: 2 });   // warps, marker, its properties
-      return (node?.children ?? []).some((w) => {
-        const p = w.properties ?? {};
-        return p.type?.value === 'warp' && p.start?.value !== p.start_original?.value;
-      });
+      return (node?.children ?? []).some((w) => w.properties?.type?.value === 'warp');
     } catch {
       return false;
     }
@@ -1070,11 +1093,14 @@ const AddOnLogic = {
       if (!near(c.start.value, c.stop.value, rec.start, rec.stop)) continue;
       // Behind its take: a piece of a warped take that LUNA did not copy (a straight copy from
       // before the take was warped) or whose take's warps differ from those it was copied with;
-      // a piece of a plain take that LUNA copied (from when the take was warped). Kept unless
-      // refreshed. Any other plain piece is kept only while it starts where it should.
+      // a piece of a plain take that LUNA copied with warp markers in it (from when the take was
+      // warped). A copy LUNA made with no markers in its span (`sig` ending ".0": the take only
+      // looked warped, rendered by LUNA for another reason) plays as the take does, so it is not
+      // behind. Kept unless refreshed. Any other plain piece is kept only while it starts where it should.
       const byLuna = rec.byLuna || !rec.id;
       const was = rec.sig ?? legacy?.get(c.id);
-      const behind = p.warped ? (!byLuna || (p.sig !== undefined && was !== undefined && was !== p.sig)) : byLuna;
+      const markerless = typeof was === 'string' && was.endsWith('.0');
+      const behind = p.warped ? (!byLuna || (p.sig !== undefined && was !== undefined && was !== p.sig)) : byLuna && !markerless;
       if (behind) {
         stale?.push(i);
         if (AddOnLogic.refreshes(p, refresh, left)) continue;
@@ -1313,7 +1339,7 @@ const AddOnLogic = {
    * clip removed and not replaced (13 clips 17 s, an eight-track group's 104 clips 51 to 99 s); a
    * swipe (one clip out, one in) takes about 0.6 s, the same across an eight-track group about 5 s.
    */
-  SAVING: 'LUNA is saving the change (a big one can take a minute or two)...',
+  SAVING: 'LUNA is saving the change...',
 
   /** Hand `counts` to `options.onPlan`; what it shows must never stop the change itself. */
   tellPlan(options, counts) {
@@ -1355,6 +1381,18 @@ const AddOnLogic = {
     if (midi) return { out: items.length, in: AddOnLogic.midiSections(list, pieces).length };
     const kept = new Set(keep.values());
     return { out: items.filter((c) => !kept.has(c)).length, in: pieces.length - keep.size };
+  },
+
+  /** Whether version `a` ("0.2.10") is newer than `b` ("0.2.4"); false when either can't be read. */
+  isNewerVersion(a, b) {
+    const parts = (v) => (typeof v === 'string' && /^\d+(\.\d+)*$/.test(v.trim()) ? v.trim().split('.').map(Number) : undefined);
+    const x = parts(a), y = parts(b);
+    if (!x || !y) return false;
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      const d = (x[i] ?? 0) - (y[i] ?? 0);
+      if (d) return d > 0;
+    }
+    return false;
   },
 
   /** Seconds each clip taken off ('out') or put on ('in') takes inside a change (see changeEstimate). */

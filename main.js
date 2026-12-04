@@ -18,6 +18,42 @@ if (/testing/i.test(location.host)) {
   document.body.append(tag);
 }
 
+// The installed version at the right of the header, so people can tell whether they have the
+// latest, and an Update button when LUNA's Add On showcase lists a newer release of this Add On
+// (LUNA reads the repo's latest release; its install_add_on downloads that and asks the user to
+// replace this one). A test build says so instead, and skips the check.
+async function showVersion() {
+  const el = $('version'), up = $('update');
+  if (/testing/i.test(location.host)) { el.textContent = 'test build'; return; }
+  const value = (r) => (r && typeof r === 'object' ? r.value : r);
+  try {
+    const id = (await luna.gui.thisInstance().catch(() => undefined))?.addOnId ?? L.STORE;
+    const mine = value(await luna.raw.get(`/gui/add_ons/${id}/version`).catch(() => undefined));
+    const latest = value(await luna.raw.get(`/gui/showcase/add_ons/${id}/version`).catch(() => undefined));
+    if (typeof mine === 'string' && mine) {
+      el.textContent = `v${mine}`;
+      el.title = `Swipe Comping ${mine}`;
+    }
+    if (!L.isNewerVersion(latest, mine)) return;
+    up.textContent = `Update to ${latest}`;
+    up.title = `Swipe Comping ${latest} is out (this is ${mine}). LUNA downloads it and asks to replace this one.`;
+    up.hidden = false;
+    up.onclick = async () => {
+      up.disabled = true;
+      try {
+        await luna.raw.post('/gui/install_add_on', { id });
+        setStatus(`LUNA is fetching Swipe Comping ${latest}: choose Replace when it asks.`);
+      } catch (e) {
+        setStatus(`Could not start the update (${e.message ?? e}): get it from LUNA's Add Ons showcase instead.`, 'error');
+      } finally {
+        up.disabled = false;
+      }
+    };
+  } catch (e) {
+    trace('version:', e.message ?? e);
+  }
+}
+
 // Key names the way this computer says them: Cmd and Option on a Mac, Ctrl and Alt on Windows.
 // (The keys themselves already work on both: the handlers take metaKey or ctrlKey, and altKey.)
 const MAC = /Mac|iPhone|iPad/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '');
@@ -1134,8 +1170,7 @@ workBox.innerHTML = `
     <div style="height:6px;background:#3a3a3a;border-radius:3px;overflow:hidden"><div data-bar style="height:100%;width:0;background:#ffb347;transition:width .25s linear"></div></div>
     <div data-left style="color:#bbb;margin-top:8px;min-height:1.45em"></div>
     <div style="color:#888;font-size:12px;margin-top:10px">Clicks, swipes and keys won't do anything until LUNA is done.</div>
-  </div>
-  <div data-strip style="position:fixed;top:0;left:0;right:0;height:3px;overflow:hidden;visibility:hidden"><div style="height:100%;width:30%;background:#ffb347;animation:swipeSweep 1.6s linear infinite"></div></div>`;
+  </div>`;
 document.body.append(workBox);
 // With no estimate (an undo, or before the change's clips are counted) the bar sweeps instead.
 document.head.append(Object.assign(document.createElement('style'), { textContent: '@keyframes swipeSweep { from { margin-left: -30%; } to { margin-left: 100%; } }' }));
@@ -1151,7 +1186,6 @@ function startWork({ clearing = false, tracks = 1, title, line = '' } = {}) {
   workBox.querySelector('[data-title]').textContent = work.title;
   workBox.querySelector('[data-bar]').style.width = '0';
   workBox.querySelector('[data-card]').style.visibility = 'hidden';
-  workBox.querySelector('[data-strip]').style.visibility = 'hidden';
   workBox.style.background = 'transparent';
   workBox.style.display = 'flex';
   work.timer = setInterval(paintWork, 250);
@@ -1214,11 +1248,6 @@ function paintWork() {
     workBox.querySelector('[data-card]').style.visibility = 'visible';
     workBox.style.background = 'rgba(0,0,0,0.55)';
   }
-  // Without the box (a swipe), a thin moving line across the top of the page while LUNA works,
-  // after half a second so a quick one-track swipe doesn't flash it.
-  const strip = workBox.querySelector('[data-strip]').style;
-  const wantStrip = workBox.querySelector('[data-card]').style.visibility === 'hidden' && elapsed >= 0.5;
-  if ((strip.visibility === 'visible') !== wantStrip) strip.visibility = wantStrip ? 'visible' : 'hidden';
   let what = work.line, left = '';
   if (est) {
     const p = L.changeProgress(est, { out: work.out, in: work.in, saving: work.saving, bodyS: work.bodyS, savingS: work.saving ? (Date.now() - work.savingT0) / 1000 : 0 });
@@ -2350,6 +2379,7 @@ async function connect() {
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
+  void showVersion();
   // LUNA's undo, redo, play and record keys keep working while this page has the focus.
   const keys = Luna.bindShortcuts(luna);
   // Inside LUNA the page leaves keys to LUNA (bindShortcuts installs nothing there). But once the

@@ -437,12 +437,27 @@ describe('warped comp clips', () => {
     engine.addNode(`${second.path}/warps/537`, { properties: { rowid: 537, type: 'warp', warp_type: 0, start: 78e9, start_original: 124e9, source_start: 33e9, source_start_original: 33e9 } });
     await engine.settled();
     expect(await L.isWarped(session, second)).toBe(true);
-    // A rendering alone counts too.
+    // A rendering alone does not count: LUNA renders crossfaded clips too. A rendering of a clip
+    // stretched whole (its recording and timeline lengths differ) does.
     engine.setValue(first.path, 'render_source_uid', 'rendered1');
     await engine.settled();
+    expect(L.isStretched(session, first)).toBe(false);
+    expect(await L.isWarped(session, first)).toBe(false);
+    const stop0 = engine.value(first.path, 'source_stop'), start0 = engine.value(first.path, 'source_start');
+    engine.setValue(first.path, 'source_stop', start0 + Math.round((stop0 - start0) * 1.05));
+    await engine.settled();
+    expect(L.isStretched(session, first)).toBe(true);
     expect(await L.isWarped(session, first)).toBe(true);
+    engine.setValue(first.path, 'source_stop', stop0);
     engine.setValue(first.path, 'render_source_uid', '');
     await engine.settled();
+    // A warp marker just added (not moved yet) makes it warped too: LUNA plays it through warping.
+    engine.addNode(`${first.path}/warps/601`, { properties: { rowid: 601, type: 'warp', warp_type: 0, start: 10e9, start_original: 10e9, source_start: 5e9, source_start_original: 5e9 } });
+    await engine.settled();
+    expect(await L.isWarped(session, first)).toBe(true);
+    engine.removeNode(`${first.path}/warps/601`);
+    await engine.settled();
+    expect(await L.isWarped(session, first)).toBe(false);
     // A swipe elsewhere keeps the warped clip; one across it would replace it.
     expect(await L.warpedClipsReplaced(session, track, comp, L.applySwipe(list, lanes[2].id, 0, BAR))).toEqual([]);
     expect(await L.warpedClipsReplaced(session, track, comp, L.applySwipe(list, lanes[2].id, 3 * BAR, 5 * BAR))).toEqual([second]);
@@ -1501,5 +1516,35 @@ describe('the SDK mirror (indexStore)', () => {
     expect(b.playlists.byId('pl').clips.items.map((c) => c.id).sort()).toEqual(['c10', 'c2', 'c3']);
     // A store that isn't shaped as expected is left alone.
     expect(L.indexStore({ cells: {} })).toBe(false);
+  });
+});
+
+describe('the version', () => {
+  it('tells a newer release from this one, part by part', () => {
+    expect(L.isNewerVersion('0.2.5', '0.2.4')).toBe(true);
+    expect(L.isNewerVersion('0.2.10', '0.2.9')).toBe(true);
+    expect(L.isNewerVersion('1.0', '0.9.9')).toBe(true);
+    expect(L.isNewerVersion('0.2.4', '0.2.4')).toBe(false);
+    expect(L.isNewerVersion('0.2.4', '0.2.4.0')).toBe(false);
+    expect(L.isNewerVersion('0.2.3', '0.2.4')).toBe(false);
+    // Nothing to compare (no listing, a test build, an odd string): no update offered.
+    for (const [a, b] of [[undefined, '0.2.4'], ['0.2.5', undefined], ['', '0.2.4'], ['0.2.5', ''], ['v0.2.5', '0.2.4'], [{}, '0.2.4']]) {
+      expect(L.isNewerVersion(a, b)).toBe(false);
+    }
+  });
+});
+
+describe('copies LUNA made while a take only looked warped', () => {
+  it('are up to date when their record has no warp markers, and behind when it has some', () => {
+    const clip = { id: 'c1', start: { value: 0 }, stop: { value: 100 }, sourceStart: { value: 0 } };
+    const lane = { clips: { items: [clip] } };
+    const piece = { take: 'T', startTick: 0, stopTick: 100, warped: false, sourceStartNs: 0 };
+    const rec = (sig) => [{ id: 'c1', start: 0, stop: 100, take: 'T', byLuna: true, sig }];
+    let stale = [];
+    expect(L.reusableClips(lane, rec('ztntfp.0'), [piece], { stale }).get(0)).toBe(clip);
+    expect(stale).toEqual([]);
+    stale = [];
+    L.reusableClips(lane, rec('k3j2a.4'), [piece], { stale });
+    expect(stale).toEqual([0]);
   });
 });

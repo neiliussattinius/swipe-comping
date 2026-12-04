@@ -32,6 +32,8 @@
     header button:disabled:hover { border-color: #5a4d3c; }
     #status { margin-left: auto; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
     #status.busy { color: var(--accent); }
+    #version { color: var(--dim); font-size: 11px; white-space: nowrap; opacity: 0.8; }
+    header button#update { color: #ffb347; border-color: #8a5a1c; }
     #status.error { color: #ff7a7a; }
     .stage { position: relative; }
     .stage canvas { display: block; width: 100%; }
@@ -108,6 +110,8 @@
     <button id="clear" title="Empty the comp">Clear comp</button>
     <button id="tidy" hidden title="Tiny gaps and scraps (under 100 ms) left where a swipe stopped just short of a section, or just past one. Pick which to clean up.">Tidy</button>
     <span id="status">Connecting...</span>
+    <span id="version"></span>
+    <button id="update" hidden>Update</button>
   </header>
   <div id="notice"><span id="noticeText"></span><button id="noticeFix"></button><button id="noticeAlt" class="secondary"></button></div>
   <div id="tidyPanel" hidden>
