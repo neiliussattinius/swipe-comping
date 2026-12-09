@@ -12,6 +12,6 @@
     "engines": ["luna"],
     "html": "index.html",
     "icon": "icon.png",
-    "screenshot": "docs/screenshot-audio.png",
+    "screenshot": "docs/screenshot-loop.png",
     "target": "app"
 }

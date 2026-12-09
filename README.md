@@ -2,15 +2,47 @@
 
 ![Swipe Comping](icon.png)
 
-An add-on for Universal Audio LUNA that lets you do swipe-comping for tracks.
+Swipe comping for Universal Audio LUNA: see every take on a track at once, and swipe across the
+best parts to build a crossfaded comp, the way Quick Swipe Comping works in Logic Pro.
 
-Swipe Comping is a full LUNA page that shows every take on a track at once, stacked like a take
-folder. Drag across the part of a take you want, and it goes into the comp, crossfaded at every
-seam. It works the way Quick Swipe Comping works in Logic Pro.
+Swipe Comping is a full LUNA page that shows every take on a track stacked like a take folder.
+Drag across the part of a take you want, and it goes into the comp, crossfaded at every seam.
 
-![Swipe Comping on a vocal track: the comp on top, built from three takes, each take's part lit in its own colour](docs/screenshot-audio.png)
+![Swipe Comping on a lead vocal: the comp on top built from four takes, each take's part lit in its own colour, with a loop set over the prechorus](docs/screenshot-loop.png)
 
 Needs LUNA 3.1.2 or newer. Tested on macOS; not yet on Windows.
+
+## What it can do
+
+- **Swipe to comp.** Drag across a take to use that stretch of it; the comp is crossfaded at every
+  seam. Click a take to switch a section to it, or drag a seam to move it.
+- **Every take at once,** newest on top, each in its own colour, with waveforms, LUNA's markers
+  and LUNA's grid.
+- **Loop while you comp.** Swipe across the bar numbers to loop a phrase, then swipe takes in
+  while it plays.
+- **Groups comp together.** Drum mics, or a bass DI and amp, in a LUNA group with Edit on comp as
+  one: the same sections on every track, each from its own matching take, as one undo step.
+- **Warped takes** go into the comp with their warps, and a yellow line tells you when a take is
+  warped again after you comped from it.
+- **MIDI takes** show their notes and comp the same way.
+- **Your view.** Make lanes and waveforms taller or shorter; each track, and each group, keeps its
+  own with the session.
+- **Clean-up tools.** Swipe under the comp to silence a stretch, fill the gaps from one take, and
+  let Tidy find the tiny gaps and scraps a swipe can leave.
+- **LUNA's own undo.** Every change is one step in LUNA's undo history, with Undo and Redo on the
+  page.
+
+## What's new in 0.2.6
+
+- **Loop while you comp.** Swipe across the bar numbers to set a loop, and it starts looping. Drag its ends to change it, or its middle to move it. The Loop button turns looping on and off; with no loop set, it loops the comp section under the playhead. Change the loop while it plays and the new one takes over at the next bar line. A loop left set with looping off shows in grey: click it to clear it.
+- **Your loop stays where you put it.** Swiping leaves your loop, LUNA's selection and the playhead as they were, and moving the playhead while looping keeps the loop.
+- **Opens where you were working.** Swipe Comping opens at the Timeline's zoom, around your selection, your loop or the playhead.
+- **Taller lanes, bigger waveforms.** Drag the lower edge of a take's name to make every take lane taller or shorter, or of SwipeComp's name for the comp row. Option-Cmd-] and Option-Cmd-[, as in LUNA, or Option+scroll, make the waveforms taller or shorter. Each track, and each group, keeps its own, saved with the session.
+- **Your version, at a glance.** The version is at the top right; click it to see what's new. After an update, a Reload button brings the new version in.
+- **Undo's label is always right.** Hover over Undo to see which step it will take back, such as Undo "Swipe Comp". That name now updates the moment LUNA records each step, so it's right straight after a swipe too, and so is the line saying what was undone.
+- **Up to date with LUNA.** Built on UA's latest LUNA Builder SDK.
+
+Earlier versions: see [Releases](https://github.com/neiliussattinius/swipe-comping/releases).
 
 ## Installing
 
@@ -66,6 +98,8 @@ installed Add On shows in the menu.
   update, a Reload button there brings the new version in (or go to the Timeline and back).
 
 ## Grouped tracks
+
+![Comping a group of four vocal tracks: the comp on top, built from three takes, each take's part lit in its own colour](docs/screenshot-audio.png)
 
 When the track is in a LUNA group that is switched on and has Edit ticked, its tracks comp only
 together, never one alone: every change makes the same sections on each grouped audio track,
