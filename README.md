@@ -45,11 +45,25 @@ installed Add On shows in the menu.
   take's name to rename it (LUNA's playlist menu shows the new name too).
 - Space or Play plays and stops. Solo solos the track. Click the ruler to move the playhead.
   Cmd+scroll (Ctrl+scroll on Windows) or pinch zooms; sideways scroll moves along.
+- Looping: swipe across the bar numbers to set a loop, and it starts looping. Drag its ends to
+  change it, or its middle to move it. Loop in the header turns looping on and off; with no loop
+  set, it loops the comp section under the playhead. Change the loop while it plays and the new
+  one takes over at the next bar line. While looping, clicking the ruler moves the playhead and
+  keeps the loop. A loop left set with looping off shows in grey: click it to clear it. Swiping
+  leaves your loop, LUNA's selection and the playhead as they were.
+- Swipe Comping opens at the Timeline's zoom, around your selection, your loop or the playhead.
+- Drag the lower edge of a take's name to make every take lane taller or shorter, or of
+  SwipeComp's name for the comp row. Option-Cmd-] and Option-Cmd-[ (Ctrl-Alt on Windows), as in
+  LUNA, or Option+scroll over the lanes, make the waveforms taller or shorter (on this page only;
+  clip gain is never touched). Each track, and each group when you comp it together, keeps its
+  own heights, saved with the session.
 - Snap uses LUNA's own Grid setting and switch, so it snaps where LUNA's Timeline would.
 - LUNA's markers show above the bar numbers, with a line in each marker's colour down through
   the takes. Click one to move the playhead there.
 - Every change is one step in LUNA's own undo history. Undo and Redo are in the header too,
   named after the step they would take.
+- The version is at the top right of the page; click it to see what's new in it. After an
+  update, a Reload button there brings the new version in (or go to the Timeline and back).
 
 ## Grouped tracks
 

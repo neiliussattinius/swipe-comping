@@ -3,7 +3,7 @@
     "id": "com.neilsattin.swipe_comp",
     "title": "Swipe Comping",
     "name": "Swipe Comping",
-    "version": "0.2.5",
+    "version": "0.2.6",
     "manufacturer": "Swipe Comping",
     "description": "See every take on a track at once and swipe across them to build a crossfaded comp, the way Logic's Quick Swipe Comping works.",
     "categories": ["Editing"],
@@ -12,5 +12,6 @@
     "engines": ["luna"],
     "html": "index.html",
     "icon": "icon.png",
+    "screenshot": "docs/screenshot-audio.png",
     "target": "app"
 }

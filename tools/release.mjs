@@ -17,6 +17,12 @@ const dirty = git('status', '--porcelain').toString().trim();
 if (dirty) console.warn('Note: there are uncommitted changes; the package is built from the last commit, without them.\n');
 
 const manifest = JSON.parse(git('show', 'HEAD:manifest.json').toString());
+// The "What's new" card (AddOnLogic.WHATS_NEW in logic.js) must describe this release.
+const whatsNew = git('show', 'HEAD:logic.js').toString().match(/WHATS_NEW:\s*{\s*version:\s*'([^']+)'/)?.[1];
+if (whatsNew !== manifest.version) {
+  console.error(`The "What's new" list in logic.js is for ${whatsNew ?? 'no version'}, but manifest.json says ${manifest.version}. Update AddOnLogic.WHATS_NEW first.`);
+  process.exit(1);
+}
 const stage = join(root, 'dist', 'stage', 'swipe-comping');
 rmSync(join(root, 'dist', 'stage'), { recursive: true, force: true });
 

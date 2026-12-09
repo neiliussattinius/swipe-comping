@@ -755,12 +755,12 @@ describe('comping an edit group', () => {
 
   it('comps a group with Edit on only together, and asks about a group without it', () => {
     const g = (on, edit, trackIds, name = 'G') => ({ uid: name, name, on, edit, trackIds });
-    expect(L.groupPlan([g(true, true, ['a', 'b'], 'Drums')], ['a', 'b'])).toEqual({ mode: 'edit', trackIds: ['a', 'b'], names: ['Drums'] });
+    expect(L.groupPlan([g(true, true, ['a', 'b'], 'Drums')], ['a', 'b'])).toEqual({ mode: 'edit', trackIds: ['a', 'b'], names: ['Drums'], uids: ['Drums'] });
     // LUNA's answer first; the group list when LUNA gives none.
-    expect(L.groupPlan([g(true, true, ['a'], 'Drums')], [])).toEqual({ mode: 'edit', trackIds: ['a'], names: ['Drums'] });
+    expect(L.groupPlan([g(true, true, ['a'], 'Drums')], [])).toEqual({ mode: 'edit', trackIds: ['a'], names: ['Drums'], uids: ['Drums'] });
     // Switched off, or switched on without Edit: the user chooses.
-    expect(L.groupPlan([g(false, true, ['a'], 'BGVs'), g(true, false, ['b', 'a'], 'Mix')], [])).toEqual({ mode: 'ask', trackIds: ['a', 'b'], names: ['BGVs', 'Mix'] });
-    expect(L.groupPlan([], [])).toEqual({ mode: 'none', trackIds: [], names: [] });
+    expect(L.groupPlan([g(false, true, ['a'], 'BGVs'), g(true, false, ['b', 'a'], 'Mix')], [])).toEqual({ mode: 'ask', trackIds: ['a', 'b'], names: ['BGVs', 'Mix'], uids: ['BGVs', 'Mix'] });
+    expect(L.groupPlan([], [])).toEqual({ mode: 'none', trackIds: [], names: [], uids: [] });
   });
 
   it('builds the same sections on every grouped track from its own takes, as one undo step', async () => {
@@ -813,6 +813,316 @@ describe('play and stop', () => {
     await engine.settled();
     expect(session.transport.tick).toBe(5 * BAR);
     expect(engine.requests.slice(seeksBefore).some((r) => /seek|play_start|locate/.test(r.path))).toBe(false);
+  });
+});
+
+describe('lane and waveform height', () => {
+  it('a dragged lane edge stays under the pointer, all lanes one height, within limits', () => {
+    // Three lanes of 60 above the dragged one's edge, below 40 px of other rows: edge at 40 + 4*60 = 280.
+    expect(L.laneHeightAt(280, 40, 3)).toBe(60);
+    expect(L.laneHeightAt(440, 40, 3)).toBe(100);           // the edge followed to 440: lanes of 100
+    expect(L.laneHeightAt(50, 40, 3)).toBe(L.LANE_MIN);     // not shorter than LANE_MIN
+    expect(L.laneHeightAt(5000, 40, 0)).toBe(L.LANE_MAX);   // nor taller than LANE_MAX
+  });
+
+  it('Option-Cmd-] doubles and Option-Cmd-[ halves the waveform height, within LUNA\'s 1/8 to 256', () => {
+    expect(L.stepWaveZoom(1, true)).toBe(2);
+    expect(L.stepWaveZoom(4, false)).toBe(2);
+    expect(L.stepWaveZoom(256, true)).toBe(256);
+    expect(L.stepWaveZoom(1 / 8, false)).toBe(1 / 8);
+    expect(L.stepWaveZoom(undefined, true)).toBe(2);
+  });
+
+  it('keeps the page\'s own waveform height once set, else none (LUNA\'s is drawn)', () => {
+    expect(L.openWaveZoom({ page: 8 })).toBe(8);
+    expect(L.openWaveZoom({ page: 8, luna: 2 })).toBe(8);   // saved by an earlier test build
+    expect(L.openWaveZoom(null)).toBeUndefined();
+    expect(L.openWaveZoom({ page: 0 })).toBeUndefined();
+    expect(L.openWaveZoom({ page: 1000 })).toBeUndefined();
+  });
+
+  it('the comp row has its own height, set by dragging its lower edge, within limits', () => {
+    expect(L.compHeightAt(40 + 72, 40)).toBe(72);
+    expect(L.compHeightAt(40 + 150.4, 40)).toBe(150);
+    expect(L.compHeightAt(45, 40)).toBe(L.COMP_MIN);
+    expect(L.compHeightAt(900, 40)).toBe(L.COMP_MAX);
+  });
+});
+
+describe('settings kept in LUNA\'s preferences', () => {
+  it('a value set by one page is read by the next (an update\'s fresh page included)', async () => {
+    const engine = new Luna.MockEngine();
+    engine.addSession('s', { name: 'Demo', tracks: ['Vox'], packageUid: 'pkg' });
+    await engine.settled();
+    const before = await Luna.connect({ port_: engine.port() });
+    await before.preferences.context('com.neilsattin.swipe_comp').set('laneHeight', 85);
+    await before.preferences.context('com.neilsattin.swipe_comp').set('groupChoice', { 'a|b': true });
+    const after = await Luna.connect({ port_: engine.port() });   // another page, with empty browser storage
+    const ctx = after.preferences.context('com.neilsattin.swipe_comp');
+    expect(await ctx.get('laneHeight')).toBe(85);
+    expect(await ctx.get('groupChoice')).toEqual({ 'a|b': true });
+    expect(await ctx.get('compHeight')).toBeUndefined();
+  });
+});
+
+describe('view settings kept in the session', () => {
+  it('a group keeps one record by its LUNA id, through member changes; a track alone has its own', () => {
+    expect(L.viewRecord('kick', { groupUids: ['g7'], memberIds: ['snare', 'hat'] })).toBe('group:g7');
+    expect(L.viewRecord('kick', { groupUids: ['g7'], memberIds: ['snare', 'hat', 'tom'] })).toBe('group:g7');   // a member added
+    expect(L.viewRecord('snare', { groupUids: ['g7'], memberIds: ['kick'] })).toBe('group:g7');                  // opened from another of its tracks
+    expect(L.viewRecord('kick', { groupUids: ['g9', 'g7', 'g7'] })).toBe('group:g7+g9');                         // two groups combined
+    expect(L.viewRecord('kick', { memberIds: ['snare'] })).toBe('group:tracks:kick,snare');                      // no uid from LUNA
+    expect(L.viewRecord('vox')).toBe('vox');
+  });
+
+  it('reads stored settings within their bounds, and the defaults for what is missing', () => {
+    expect(L.readView(undefined)).toEqual({ laneHeight: 60, compHeight: 72, waveHeight: undefined });
+    expect(L.readView({ laneHeight: 85, compHeight: 120, waveHeight: 4 })).toEqual({ laneHeight: 85, compHeight: 120, waveHeight: 4 });
+    expect(L.readView({ laneHeight: 5, compHeight: 9999, waveHeight: null })).toEqual({ laneHeight: L.LANE_MIN, compHeight: L.COMP_MAX, waveHeight: undefined });
+  });
+
+  it('writes them into the session outside the undo history, where another page finds them', async () => {
+    const { engine, session } = await sessionWithTakes();
+    const steps = engine.undoEntries ? engine.undoEntries('s').length : 0;
+    await L.keepInSession(session, 'group:g7', 'view', { laneHeight: 85, compHeight: 120, waveHeight: 2 });
+    await L.keepInSession(session, 'group:g7', 'view', { laneHeight: 90, compHeight: 120, waveHeight: 2 });   // set again
+    await L.keepInSession(session, 'group:g7', 'together', true);
+    await engine.settled();
+    if (engine.undoEntries) expect(engine.undoEntries('s')).toHaveLength(steps);
+    const other = await Luna.connect({ port_: engine.port() });
+    const s2 = await other.session();
+    await s2.ready();
+    await L.store(s2).load();
+    expect(L.readView(L.store(s2).value('group:g7', 'view').value)).toEqual({ laneHeight: 90, compHeight: 120, waveHeight: 2 });
+    expect(L.store(s2).value('group:g7', 'together').value).toBe(true);
+  });
+});
+
+describe('the loop', () => {
+  const sec = [{ take: 'A', start: 2 * BAR, stop: 4 * BAR }, { take: 'B', start: 4 * BAR, stop: 6 * BAR }];
+
+  it('a drag on the bar numbers draws a loop, moves one end, or slides it along', () => {
+    const r = { start: 2 * BAR, stop: 4 * BAR }, bar = (t) => Math.round(t / BAR) * BAR;
+    expect(L.loopDrag('new', undefined, 5 * BAR, 3 * BAR)).toEqual({ start: 3 * BAR, stop: 5 * BAR });
+    expect(L.loopDrag('new', r, 5.2 * BAR, 6.9 * BAR, { snap: bar })).toEqual({ start: 5 * BAR, stop: 7 * BAR });
+    expect(L.loopDrag('start', r, 2 * BAR, 1.1 * BAR, { snap: bar })).toEqual({ start: 1 * BAR, stop: 4 * BAR });
+    expect(L.loopDrag('stop', r, 4 * BAR, 6 * BAR)).toEqual({ start: 2 * BAR, stop: 6 * BAR });
+    expect(L.loopDrag('stop', r, 4 * BAR, 1 * BAR)).toEqual({ start: 1 * BAR, stop: 2 * BAR });   // dragged past the start
+    expect(L.loopDrag('move', r, 3 * BAR, 6.1 * BAR, { snap: bar })).toEqual({ start: 5 * BAR, stop: 7 * BAR });
+    expect(L.loopDrag('move', r, 3 * BAR, 0)).toEqual({ start: 0, stop: 2 * BAR });            // not before the start of the session
+    expect(L.loopDrag('new', undefined, 3.2 * BAR, 3.4 * BAR, { snap: bar })).toBeUndefined(); // snapped to nothing
+  });
+
+  it('sets the loop points, turns looping on, and puts the stopped playhead at the start', async () => {
+    const { engine, session } = await sessionWithTakes();
+    const t = session.transport;
+    expect(L.loopRange(session)).toBeUndefined();
+    expect(await L.setLoop(session, 6 * BAR, 2 * BAR)).toBe(true);
+    await engine.settled();
+    expect(L.loopRange(session)).toEqual({ start: 2 * BAR, stop: 6 * BAR });
+    expect(t.looping.value).toBe(true);
+    expect(t.tick).toBe(2 * BAR);
+    // A loop later than the old one entirely: its points never cross on the way.
+    expect(await L.setLoop(session, 8 * BAR, 9 * BAR)).toBe(true);
+    await engine.settled();
+    expect(L.loopRange(session)).toEqual({ start: 8 * BAR, stop: 9 * BAR });
+    expect(await L.setLoop(session, 3 * BAR, 3 * BAR)).toBe(false);
+  });
+
+  it('while looping, moving the playhead keeps the loop; with looping off it is LUNA\'s locate', async () => {
+    const { engine, session } = await sessionWithTakes();
+    const t = session.transport;
+    await L.setLoop(session, 2 * BAR, 4 * BAR);
+    await engine.settled();
+    await L.moveHead(session, 7 * BAR);
+    await engine.settled();
+    expect(t.tick).toBe(7 * BAR);
+    expect(L.loopRange(session)).toEqual({ start: 2 * BAR, stop: 4 * BAR });
+    await t.looping.set(false);
+    await L.moveHead(session, 5 * BAR);
+    await engine.settled();
+    expect(t.tick).toBe(5 * BAR);
+    expect(L.loopRange(session)).toBeUndefined();   // both points on the playhead, as LUNA's ruler click leaves them
+  });
+
+  it('the Loop button turns looping off and on, and with no loop set loops the comp section under the playhead', async () => {
+    const { engine, session } = await sessionWithTakes();
+    const t = session.transport;
+    await t.seek(1 * BAR);
+    await engine.settled();
+    expect(await L.toggleLoop(session, sec, t.tick)).toBe('none');
+    expect(t.looping.value).not.toBe(true);
+    await t.seek(4.5 * BAR);
+    await engine.settled();
+    expect(await L.toggleLoop(session, sec, t.tick)).toBe('section');
+    await engine.settled();
+    expect(L.loopRange(session)).toEqual({ start: 4 * BAR, stop: 6 * BAR });
+    expect(t.looping.value).toBe(true);
+    expect(await L.toggleLoop(session, sec, t.tick)).toBe('off');
+    await engine.settled();
+    expect(t.looping.value).toBe(false);
+    expect(L.loopRange(session)).toEqual({ start: 4 * BAR, stop: 6 * BAR });   // the points stay
+    expect(await L.toggleLoop(session, sec, t.tick)).toBe('on');
+    await engine.settled();
+    expect(t.looping.value).toBe(true);
+    // LUNA's resting state after a click on its ruler: looping on, the range empty. That loops
+    // nothing, so the button isn't lit, and a press loops the section under the playhead.
+    await t.seek(2.5 * BAR);
+    await engine.settled();
+    expect(t.looping.value).toBe(true);
+    expect(L.isLooping(session)).toBe(false);
+    expect(await L.toggleLoop(session, sec, t.tick)).toBe('section');
+    await engine.settled();
+    expect(L.loopRange(session)).toEqual({ start: 2 * BAR, stop: 4 * BAR });
+    expect(L.isLooping(session)).toBe(true);
+  });
+
+  it('a loop changed while playing is handed over at the next bar line, so LUNA plays the new one', async () => {
+    const { engine, session } = await sessionWithTakes();
+    const t = session.transport;
+    const tl = session.musical.timeline, bar = (n) => tl.tickAt({ bar: n });
+    await L.setLoop(session, bar(2), bar(6));
+    await t.play();
+    await engine.settled();
+    const syncs = (from) => engine.requests.slice(from).filter((r) => /sync_playback/.test(r.path));
+    // The playhead in bar 3, the new loop 2-8: playback carries on from bar 4 on the new loop.
+    engine.setValue('/sessions/s', 'location', engine.locationAt('/sessions/s', bar(3) + BEAT));
+    await engine.settled();
+    let from = engine.requests.length;
+    await L.setLoop(session, bar(2), bar(8));
+    await engine.settled();
+    expect(syncs(from)).toHaveLength(1);
+    expect(t.playStart.value).toBe(bar(4));
+    expect(L.loopRange(session)).toEqual({ start: bar(2), stop: bar(8) });
+    // A new loop away from the playhead: playback moves to its start at the bar line.
+    from = engine.requests.length;
+    await L.setLoop(session, bar(10), bar(12));
+    await engine.settled();
+    expect(syncs(from)).toHaveLength(1);
+    expect(t.playStart.value).toBe(bar(10));
+    // Looping off while playing: handed over too, carrying on from the next bar.
+    from = engine.requests.length;
+    expect(await L.toggleLoop(session, [], t.tick)).toBe('off');
+    await engine.settled();
+    expect(syncs(from)).toHaveLength(1);
+    await t.stop();
+    await engine.settled();
+    // Stopped: no hand-over; the playhead just goes to the loop's start.
+    from = engine.requests.length;
+    await L.setLoop(session, bar(1), bar(2));
+    await engine.settled();
+    expect(syncs(from)).toHaveLength(0);
+    expect(t.tick).toBe(bar(1));
+  });
+
+  it('a comp change puts back the selection, loop and play start that LUNA moved on the way', async () => {
+    const { engine, session } = await sessionWithTakes();
+    const t = session.transport, c = session.context;
+    await L.setLoop(session, 2 * BAR, 6 * BAR);
+    await c.selectionStart.set(BAR);
+    await c.selectionStop.set(3 * BAR);
+    await engine.settled();
+    // As LUNA's promote_takes does: the selection, and with it the loop and play start, to a section.
+    const before = engine.requests.length;
+    const r = await L.keepPlace(session, async () => {
+      await c.selectionStart.set(7 * BAR); await c.selectionStop.set(8 * BAR);
+      await t.loopStart.set(7 * BAR); await t.loopStop.set(8 * BAR); await t.playStart.set(7 * BAR);
+      return 'done';
+    });
+    await engine.settled();
+    expect(r).toBe('done');
+    expect(L.loopRange(session)).toEqual({ start: 2 * BAR, stop: 6 * BAR });
+    expect([c.selectionStart.value, c.selectionStop.value]).toEqual([BAR, 3 * BAR]);
+    expect(t.playStart.value).toBe(2 * BAR);
+    expect(engine.requests.slice(before).filter((q) => q.verb === 'set').length).toBe(5 + 5);   // the five moved, and the five put back
+    // Nothing moved: nothing written back.
+    const from = engine.requests.length;
+    await L.keepPlace(session, async () => {});
+    await engine.settled();
+    expect(engine.requests.slice(from).filter((q) => q.verb === 'set')).toEqual([]);
+    // Nothing selected before (LUNA's cleared selection, null): nothing selected after.
+    for (const p of [c.selectionStart, c.selectionStop, c.selectionTracks]) await p.set(null);
+    await engine.settled();
+    await L.keepPlace(session, async () => {
+      await c.selectionStart.set(7 * BAR); await c.selectionStop.set(8 * BAR); await c.selectionTracks.set(['t1']);
+    });
+    await engine.settled();
+    expect([c.selectionStart.value, c.selectionStop.value, c.selectionTracks.value]).toEqual([null, null, null]);
+    // LUNA ties the loop and play start to the selection whenever the selection is written
+    // (measured 12/9). With that link, a change that moved only the selection must still leave the
+    // loop as it was, after the selection is put back (else the loop ends up cleared).
+    const realSet = engine.set.bind(engine);
+    engine.set = (from, path, value, params) => {
+      const r = realSet(from, path, value, params);
+      if (/\/contexts\/main\/selection_(start|stop)$/.test(path)) {
+        const v = (n) => { const x = engine.value('/sessions/s/contexts/main', n); return typeof x === 'number' ? x : 0; };
+        engine.setValue('/sessions/s', 'loop_start', v('selection_start'));
+        engine.setValue('/sessions/s', 'loop_stop', v('selection_stop'));
+        engine.setValue('/sessions/s', 'play_start', v('selection_start'));
+      }
+      return r;
+    };
+    // What LUNA holds (the page reads LUNA itself; the mock's link pushes can reach the SDK's copy late).
+    const held = () => ({ loop: [engine.value('/sessions/s', 'loop_start'), engine.value('/sessions/s', 'loop_stop')], play: engine.value('/sessions/s', 'play_start'),
+      sel: [engine.value('/sessions/s/contexts/main', 'selection_start'), engine.value('/sessions/s/contexts/main', 'selection_stop')] });
+    for (const p of [c.selectionStart, c.selectionStop]) await p.set(null);   // nothing selected; the link puts the loop at 0..0
+    await engine.settled();
+    await t.loopStart.set(2 * BAR); await t.loopStop.set(6 * BAR); await t.playStart.set(2 * BAR);
+    await engine.settled();
+    expect(held().loop).toEqual([2 * BAR, 6 * BAR]);
+    await L.keepPlace(session, async () => {
+      await c.selectionStart.set(7 * BAR); await c.selectionStop.set(8 * BAR);   // the link moves the loop too
+      await engine.settled();
+    });
+    await engine.settled();
+    expect(held()).toEqual({ loop: [2 * BAR, 6 * BAR], play: 2 * BAR, sel: ['null', 'null'] });
+    await L.keepPlace(session, async () => {
+      await c.selectionStart.set(7 * BAR); await c.selectionStop.set(8 * BAR);
+      await engine.settled();
+      await t.loopStart.set(2 * BAR); await t.loopStop.set(6 * BAR); await t.playStart.set(2 * BAR);   // the loop as before, the selection not
+      await engine.settled();
+    });
+    await engine.settled();
+    expect(held()).toEqual({ loop: [2 * BAR, 6 * BAR], play: 2 * BAR, sel: ['null', 'null'] });
+    engine.set = realSet;
+    // A failing change still fails, after the loop is put back.
+    await expect(L.keepPlace(session, async () => { await t.loopStart.set(9 * BAR); await t.loopStop.set(10 * BAR); throw new Error('refused'); })).rejects.toThrow('refused');
+    await engine.settled();
+    expect(L.loopRange(session)).toEqual({ start: 2 * BAR, stop: 6 * BAR });
+  });
+
+  it('opens at LUNA\'s zoom around the selection, the loop, or the playhead', () => {
+    const W = 1000, px = W / (8 * BAR);   // LUNA showing 8 bars across that width
+    const extent = { start: 0, stop: 100 * BAR };
+    expect(L.openView({ pxPerTick: px, widthPx: W, playhead: 30 * BAR, extent })).toEqual({ start: 30 * BAR - (8 * BAR) / 3, end: 30 * BAR - (8 * BAR) / 3 + 8 * BAR });
+    // A selection wins over the loop, and is centred.
+    expect(L.openView({ pxPerTick: px, widthPx: W, selection: { start: 40 * BAR, stop: 42 * BAR }, loop: { start: 10 * BAR, stop: 11 * BAR }, playhead: 30 * BAR, extent })).toEqual({ start: 37 * BAR, end: 45 * BAR });
+    // An empty selection (LUNA's after a click) doesn't count; the loop does.
+    expect(L.openView({ pxPerTick: px, widthPx: W, selection: { start: 5 * BAR, stop: 5 * BAR }, loop: { start: 10 * BAR, stop: 12 * BAR }, extent })).toEqual({ start: 7 * BAR, end: 15 * BAR });
+    // A range wider than LUNA's zoom shows: zoomed out to show it whole.
+    const wide = L.openView({ pxPerTick: px, widthPx: W, selection: { start: 20 * BAR, stop: 40 * BAR }, extent });
+    expect(wide.end - wide.start).toBe(25 * BAR);
+    expect(wide.start).toBe(17.5 * BAR);
+    // Not before the start of the session.
+    expect(L.openView({ pxPerTick: px, widthPx: W, playhead: BAR, extent }).start).toBe(0);
+    // Nothing to go on, or a place away from every take: undefined, and the page fits the takes.
+    expect(L.openView({ widthPx: W, playhead: 30 * BAR, extent })).toBeUndefined();
+    expect(L.openView({ pxPerTick: px, widthPx: W, playhead: 300 * BAR, extent })).toBeUndefined();
+  });
+
+  it('Play with the playhead off screen starts from the loop when looping and the loop is on screen', async () => {
+    const { engine, session } = await sessionWithTakes();
+    const t = session.transport;
+    await L.setLoop(session, 5 * BAR, 6 * BAR);
+    await engine.settled();
+    await L.moveHead(session, 20 * BAR);
+    await engine.settled();
+    await L.playOrStop(session, 4 * BAR, 8 * BAR);
+    await engine.settled();
+    expect(t.playing.value).toBe(true);
+    expect(t.playStart.value).toBe(5 * BAR);
+    expect(L.loopRange(session)).toEqual({ start: 5 * BAR, stop: 6 * BAR });
+    await L.playOrStop(session, 4 * BAR, 8 * BAR);
   });
 });
 
@@ -1476,7 +1786,7 @@ describe('progress while a comp change is made', () => {
 });
 
 describe('the SDK mirror (indexStore)', () => {
-  it('mirrors what the SDK mirrors, forgets only the removed subtree, and leaves out warp markers', async () => {
+  it('leaves out warp markers and otherwise mirrors what the SDK mirrors, removals included', async () => {
     const engine = new Luna.MockEngine();
     engine.addSession('s', { name: 'Demo', tracks: ['Vox'], packageUid: 'pkg' });
     const clip = (id, warps = 0) => {

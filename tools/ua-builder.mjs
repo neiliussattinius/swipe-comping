@@ -3,7 +3,7 @@
 // SDK is on this computer, so package.json names no path on any one machine. It looks, in order:
 //   1. LUNA_BUILDER_SDK, a folder holding UA's SDK (the one with sdk/cli.js in it)
 //   2. node_modules/@uaudio/luna-builder-sdk, if someone installed it there
-//   3. UA's ua-luna-builder Claude Code plugin, newest version
+//   3. UA's ua-luna-builder Claude Code plugin: the marketplace checkout, else the newest cached version
 //      (add it in Claude Code: /plugin marketplace add uaudio-labs/luna-builder-sdk)
 // The tests do not need any of this: they run on the SDK bundle in vendor/.
 import { existsSync, readdirSync } from 'node:fs';
@@ -31,6 +31,11 @@ export function findCli() {
   const local = join(root, 'node_modules', '@uaudio', 'luna-builder-sdk');
   tried.push(local);
   if (cliIn(local)) return { cli: cliIn(local), tried };
+  // UA's marketplace checkout, which /plugin marketplace update refreshes: UA ships updates under the
+  // same version number (3.1.2 Update 1 and 2), which the plugin cache below doesn't pick up.
+  const market = join(homedir(), '.claude', 'plugins', 'marketplaces', 'luna-builder-sdk', 'plugins', 'ua-luna-builder');
+  tried.push(market);
+  if (cliIn(market)) return { cli: cliIn(market), tried };
   const plugin = join(homedir(), '.claude', 'plugins', 'cache', 'luna-builder-sdk', 'ua-luna-builder');
   tried.push(plugin);
   if (existsSync(plugin)) {

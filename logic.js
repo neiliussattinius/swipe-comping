@@ -681,10 +681,238 @@ const AddOnLogic = {
   async playOrStop(session, viewStart, viewEnd) {
     const t = session.transport;
     if (t.playing.value) { await t.stop(); return false; }
-    const at = t.tick;
-    if (!(at >= viewStart && at <= viewEnd)) await t.seek(Math.max(0, Math.round(viewStart)));
+    const at = t.tick, loop = t.looping.value === true ? AddOnLogic.loopRange(session) : undefined;
+    if (!(at >= viewStart && at <= viewEnd)) {
+      // Off screen: from the loop's start when looping and it's on screen, else the left edge.
+      await AddOnLogic.moveHead(session, loop && loop.start >= viewStart && loop.start <= viewEnd ? loop.start : viewStart);
+    }
     await t.play();
     return true;
+  },
+
+  // ── what's new ─────────────────────────────────────────────────────────────────────────
+
+  /**
+   * What this release adds, for the "What's new" card (shown once after an update, and any time from
+   * the version at the top right) and the release description. `version` must be the manifest's:
+   * tools/release.mjs refuses to pack when it isn't, so the card never describes another release.
+   */
+  WHATS_NEW: {
+    version: '0.2.6',
+    items: [
+      ['Loop while you comp', 'Swipe across the bar numbers to set a loop, and it starts looping. Drag its ends to change it, or its middle to move it. The Loop button turns looping on and off; with no loop set, it loops the comp section under the playhead. Change the loop while it plays and the new one takes over at the next bar line. A loop left set with looping off shows in grey: click it to clear it.'],
+      ['Your loop stays where you put it', 'Swiping leaves your loop, LUNA\'s selection and the playhead as they were, and moving the playhead while looping keeps the loop.'],
+      ['Opens where you were working', 'Swipe Comping opens at the Timeline\'s zoom, around your selection, your loop or the playhead.'],
+      ['Taller lanes, bigger waveforms', 'Drag the lower edge of a take\'s name to make every take lane taller or shorter, or of SwipeComp\'s name for the comp row. Option-Cmd-] and Option-Cmd-[, as in LUNA, or Option+scroll, make the waveforms taller or shorter. Each track, and each group, keeps its own, saved with the session.'],
+      ['Your version, at a glance', 'The version is at the top right; click it to see what\'s new. After an update, a Reload button brings the new version in.'],
+      ['Undo\'s label is always right', 'Hover over Undo to see which step it will take back, such as Undo "Swipe Comp". That name now updates the moment LUNA records each step, so it\'s right straight after a swipe too, and so is the line saying what was undone.'],
+      ['Up to date with LUNA', 'Built on UA\'s latest LUNA Builder SDK.'],
+    ],
+  },
+
+  // ── lane and waveform height ───────────────────────────────────────────────────────────
+
+  LANE_DEFAULT: 60,
+  COMP_DEFAULT: 72,
+
+  /**
+   * The record in the page's session storage that holds a view's settings (lane height, comp row
+   * height, waveform height) and, for a group, its "comp together?" answer: per
+   * track, and per group when comping one, kept through member changes. Comping a group: the
+   * record of its LUNA group(s), by uid (`group:<uid>`; several joined when a track's groups
+   * combine), which stays the same when members change or the group is renamed; when LUNA gives no
+   * uid, the group's tracks (`group:tracks:<ids>`). A track comped alone: its own record (its id).
+   */
+  viewRecord(trackId, { groupUids = [], memberIds = [] } = {}) {
+    const uids = [...new Set(groupUids.filter(Boolean))].sort();
+    if (uids.length) return `group:${uids.join('+')}`;
+    const members = [...new Set([trackId, ...memberIds].filter(Boolean))].sort();
+    return members.length > 1 ? `group:tracks:${members.join(',')}` : trackId;
+  },
+
+  /** A record's stored view settings (`view` field), each checked and kept in bounds; the
+   *  defaults for anything missing. `waveHeight` undefined: LUNA's own waveform zoom. */
+  readView(v) {
+    const o = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    return {
+      laneHeight: Number.isFinite(o.laneHeight) ? AddOnLogic.laneHeightAt(o.laneHeight, 0, 0) : AddOnLogic.LANE_DEFAULT,
+      compHeight: Number.isFinite(o.compHeight) ? AddOnLogic.compHeightAt(o.compHeight, 0) : AddOnLogic.COMP_DEFAULT,
+      waveHeight: AddOnLogic.openWaveZoom({ page: o.waveHeight }),
+    };
+  },
+
+  /** Write a field of a record in the page's session storage, outside the undo history. */
+  async keepInSession(session, record, field, value) {
+    const store = AddOnLogic.store(session);
+    if (store.value(record, field).value === undefined) await store.add(record, field, value, { undoable: false });
+    else await store.set(record, field, value, { undoable: false });
+  },
+
+  LANE_MIN: 36,
+  LANE_MAX: 240,
+  COMP_MIN: 40,
+  COMP_MAX: 240,
+
+  /** The comp row's height while its lower edge is dragged to `y` (px, from the top of the page's
+   *  top area), the row starting at `top`. Whole pixels, within COMP_MIN..COMP_MAX. */
+  compHeightAt(y, top) {
+    const h = Math.round(y - top);
+    return Math.min(AddOnLogic.COMP_MAX, Math.max(AddOnLogic.COMP_MIN, Number.isFinite(h) ? h : AddOnLogic.COMP_MIN));
+  },
+
+  /**
+   * The lane height while the lower edge of a lane is dragged to `y` (px, in the takes area): every
+   * take lane, and every grouped track's comp row, the same height. `k` is how many of those lie
+   * above the dragged one and `fixed` the height of everything else above its edge, so the edge
+   * stays under the pointer. Whole pixels, within LANE_MIN..LANE_MAX.
+   */
+  laneHeightAt(y, fixed, k) {
+    const h = Math.round((y - fixed) / (k + 1));
+    return Math.min(AddOnLogic.LANE_MAX, Math.max(AddOnLogic.LANE_MIN, Number.isFinite(h) ? h : AddOnLogic.LANE_MIN));
+  },
+
+  /**
+   * The waveform height after a step taller (`up`) or shorter: doubled or halved, within LUNA's own
+   * bounds for its waveform zoom, 1/8 to 256.
+   */
+  stepWaveZoom(z, up) {
+    const now = Number.isFinite(z) && z > 0 ? z : 1;
+    return Math.min(256, Math.max(1 / 8, up ? now * 2 : now / 2));
+  },
+
+  /**
+   * The page's own waveform height as saved (`saved.page`), or undefined when it was never set here:
+   * the page then draws at LUNA's own waveform zoom.
+   */
+  openWaveZoom(saved) {
+    const z = saved?.page;
+    return Number.isFinite(z) && z >= 1 / 8 && z <= 256 ? z : undefined;
+  },
+
+  // ── the loop ──────────────────────────────────────────────────────────────────────────
+
+  /**
+   * The session's loop range, `{ start, stop }` in ticks, or undefined when it has none. LUNA keeps
+   * its loop points equal (an empty range) after a plain click on its Timeline ruler.
+   */
+  loopRange(session) {
+    const t = session.transport, a = t.loopStart.value, b = t.loopStop.value;
+    return typeof a === 'number' && typeof b === 'number' && b > a ? { start: a, stop: b } : undefined;
+  },
+
+  /**
+   * Move the playhead to `tick`. LUNA's own locate (`seek`, and a click on its ruler) puts both loop
+   * points there too, which ends the loop; so while looping only the play start moves, and the loop
+   * stays. With looping off it is LUNA's locate, as on LUNA's Timeline. (LUNA stops playback at the
+   * loop's end even with looping off: a range left behind would stop playback short.)
+   */
+  async moveHead(session, tick) {
+    const t = session.transport, at = Math.max(0, Math.round(tick));
+    if (AddOnLogic.isLooping(session)) await t.setPlayStart(at);
+    else await t.seek(at);
+  },
+
+  /**
+   * Loop `start`..`stop` (ticks, either order) and turn looping on; stopped, the playhead goes to the
+   * loop's start, as after a drag on LUNA's ruler. The points are written in an order that never
+   * puts the start after the stop. While playing, playback is handed over at the next bar line (see
+   * resyncLoop), since LUNA keeps playing the loop it started with. Resolves false, changing
+   * nothing, for an empty range.
+   */
+  async setLoop(session, start, stop) {
+    const t = session.transport, a = Math.max(0, Math.round(Math.min(start, stop))), b = Math.round(Math.max(start, stop));
+    if (!(b > a)) return false;
+    const oldStop = t.loopStop.value;
+    if (typeof oldStop === 'number' && a >= oldStop) { await t.loopStop.set(b); await t.loopStart.set(a); }
+    else { await t.loopStart.set(a); await t.loopStop.set(b); }
+    if (t.looping.value !== true) await t.looping.set(true);
+    if (t.playing.value !== true) await t.setPlayStart(a);
+    else await AddOnLogic.resyncLoop(session);
+    return true;
+  },
+
+  /**
+   * After the loop changes during playback: LUNA goes on playing the loop it started with until
+   * playback restarts (seen 12/9: neither a new range nor switching looping off and on was
+   * picked up; stop and start was). LUNA's sync_playback restarts playback from the play start
+   * without stopping, and with `next_bar` does it on the next bar line. So the play start goes to
+   * that bar when it falls inside the loop (playback carries on without a jump, now on the new
+   * loop), else to the loop's start (playback moves there at the bar line). Looping off, the next
+   * bar, so playback carries on unlooped. Does nothing while stopped.
+   */
+  async resyncLoop(session) {
+    const t = session.transport;
+    if (t.playing.value !== true) return false;
+    const tl = session.musical.timeline, here = t.location.value?.tick ?? t.tick;
+    const next = tl.tickAt({ bar: tl.barBeat(Math.max(0, here)).bar + 1 });
+    const loop = AddOnLogic.isLooping(session) ? AddOnLogic.loopRange(session) : undefined;
+    const to = !loop || (next >= loop.start && next < loop.stop) ? next : loop.start;
+    await t.setPlayStart(to, { sync: 'next_bar' });
+    return true;
+  },
+
+  /**
+   * Where the page opens on a track: LUNA's Timeline zoom (`pxPerTick`, the main context's
+   * pixels_per_tick, over `widthPx` of lane) around the place being worked on: the edit selection
+   * if there is one, else the loop while looping (both shown whole, zoomed out if need be), else
+   * the playhead, a third of the way in. LUNA doesn't publish how its Timeline is scrolled, so
+   * this is the nearest the page can come to "where the Timeline was". Undefined, for the page to
+   * fit the takes instead, when there's nothing to go on or the place is away from every take
+   * (`extent`, the takes' `{ start, stop }`).
+   */
+  openView({ pxPerTick, widthPx, selection, loop, playhead, extent } = {}) {
+    const Q = Luna.QUARTER_NOTE, MAX = Luna.WHOLE_NOTE * 4000;
+    let span = pxPerTick > 0 && widthPx > 0 ? Math.min(MAX, Math.max(Q, widthPx / pxPerTick)) : undefined;
+    const range = [selection, loop].find((r) => r && r.stop > r.start);
+    let view;
+    if (range) {
+      const len = range.stop - range.start;
+      if (span === undefined || span < len * 1.1) span = len * 1.25;
+      const start = Math.max(0, range.start - (span - len) / 2);
+      view = { start, end: start + span };
+    } else if (typeof playhead === 'number' && span !== undefined) {
+      const start = Math.max(0, playhead - span / 3);
+      view = { start, end: start + span };
+    }
+    if (!view || (extent && (view.end <= extent.start || view.start >= extent.stop))) return undefined;
+    return view;
+  },
+
+  /** Whether the session loops now: looping on and a loop range set. LUNA leaves looping on with
+   *  the range empty after a plain click on its ruler, which loops nothing. */
+  isLooping(session) {
+    return session.transport.looping.value === true && !!AddOnLogic.loopRange(session);
+  },
+
+  /**
+   * The Loop button. Looping: turn it off. Not looping, with a loop range: turn it on. With none:
+   * loop the comp section under `tick` (the playhead). Resolves 'off', 'on', 'section', or 'none'
+   * when there was nothing to loop.
+   */
+  async toggleLoop(session, sections, tick) {
+    const t = session.transport;
+    if (AddOnLogic.isLooping(session)) { await t.looping.set(false); await AddOnLogic.resyncLoop(session); return 'off'; }
+    if (AddOnLogic.loopRange(session)) { await t.looping.set(true); await AddOnLogic.resyncLoop(session); return 'on'; }
+    const s = sections.find((x) => x.start <= tick && tick < x.stop);
+    if (!s) return 'none';
+    await AddOnLogic.setLoop(session, s.start, s.stop);
+    return 'section';
+  },
+
+  /**
+   * The loop a drag on the bar numbers makes, from `t0` (where it began) to `t1` (the pointer now):
+   * `mode` 'new' draws one, 'start' or 'stop' moves that end of `range`, 'move' slides `range` along
+   * keeping its length. `snap` snaps a tick to the grid. Undefined when shorter than `minLen`.
+   */
+  loopDrag(mode, range, t0, t1, { snap = (t) => Math.round(t), minLen = 1 } = {}) {
+    let a, b;
+    if (mode === 'start' && range) { a = snap(t1); b = range.stop; }
+    else if (mode === 'stop' && range) { a = range.start; b = snap(t1); }
+    else if (mode === 'move' && range) { const len = range.stop - range.start; a = Math.max(0, snap(range.start + (t1 - t0))); b = a + len; }
+    else { a = snap(t0); b = snap(t1); }
+    if (a > b) [a, b] = [b, a];
+    a = Math.max(0, a);
+    return b - a >= minLen ? { start: a, stop: b } : undefined;
   },
 
   // ── changing the session ──────────────────────────────────────────────────────────────
@@ -1239,10 +1467,11 @@ const AddOnLogic = {
     const linked = groups.filter((g) => g.on && g.edit);
     if (lunaIds.length || linked.length) {
       const ids = lunaIds.length ? lunaIds : [...new Set(linked.flatMap((g) => g.trackIds))];
-      return { mode: 'edit', trackIds: ids, names: linked.map((g) => g.name) };
+      return { mode: 'edit', trackIds: ids, names: linked.map((g) => g.name), uids: linked.map((g) => g.uid).filter(Boolean) };
     }
     const ids = [...new Set(groups.flatMap((g) => g.trackIds))];
-    return ids.length ? { mode: 'ask', trackIds: ids, names: groups.filter((g) => g.trackIds.length).map((g) => g.name) } : { mode: 'none', trackIds: [], names: [] };
+    const holding = groups.filter((g) => g.trackIds.length);
+    return ids.length ? { mode: 'ask', trackIds: ids, names: holding.map((g) => g.name), uids: holding.map((g) => g.uid).filter(Boolean) } : { mode: 'none', trackIds: [], names: [], uids: [] };
   },
 
   /**
@@ -1321,16 +1550,77 @@ const AddOnLogic = {
    * comp from before it kept one), when `fadeMs` differs from the length the comp was last
    * built with, or with `{ full: true }`.
    */
+  /**
+   * Run `fn`, a comp change, and then put back what LUNA moved on the way: its promote_takes (the
+   * copy of a warped take's section, and of every MIDI section) sets the main window's edit
+   * selection to the section, and LUNA's loop points and play start follow the selection (seen
+   * 12/9: after a swipe on the drum group the selection and the loop were the last section swiped,
+   * on all eight tracks). The selection, loop points, looping and play start are read from LUNA
+   * before and after, and only what changed is written back: the selection first, then, read again
+   * since writing the selection moves them, the loop points in an order that never crosses them,
+   * then looping and the play start. None of it is an
+   * undo step. Nothing selected before (a cleared selection, which LUNA keeps as null, or an empty
+   * one, start on stop) means nothing selected after. A fault while putting things
+   * back never hides the comp change's own outcome.
+   */
+  async keepPlace(session, fn) {
+    const ctx = `${session.path}/contexts/main`, t = session.transport, c = session.context;
+    const items = [
+      [ctx, 'selection_start', c.selectionStart], [ctx, 'selection_stop', c.selectionStop],
+      [ctx, 'selection_tracks', c.selectionTracks], [ctx, 'selection_playlists', c.selectionPlaylists],
+      [session.path, 'loop_start', t.loopStart], [session.path, 'loop_stop', t.loopStop],
+      [session.path, 'looping', t.looping], [session.path, 'play_start', t.playStart],
+    ].filter(([, , prop]) => prop && typeof prop.set === 'function');
+    const read = async () => {
+      const out = {};
+      for (const at of [ctx, session.path]) {
+        const names = items.filter(([p]) => p === at).map(([, n]) => n);
+        const r = await session.client.raw.get(at, { children: false, propfilter: names });
+        for (const n of names) {
+          const v = r?.properties?.[n];
+          const value = v && typeof v === 'object' && !Array.isArray(v) && 'value' in v ? v.value : v;
+          out[n] = value === 'null' ? null : value;
+        }
+      }
+      return out;
+    };
+    let before;
+    try { before = await read(); } catch { before = undefined; }
+    try {
+      return await fn();
+    } finally {
+      if (before) {
+        try {
+          // A selection goes back to null too (cleared, as LUNA clears it); the loop and play start never do.
+          const put = async (now, n) => {
+            if (JSON.stringify(now[n]) === JSON.stringify(before[n]) || before[n] === undefined || (before[n] === null && !n.startsWith('selection_'))) return;
+            await items.find(([, name]) => name === n)[2].set(before[n]);
+          };
+          let now = await read();
+          for (const n of ['selection_start', 'selection_stop', 'selection_tracks', 'selection_playlists']) await put(now, n);
+          // Writing the selection moves LUNA's loop points and play start to it (measured 12/9: a
+          // cleared selection put the loop at 0..0, an empty one at bar 25 put it at 25..25), so they
+          // are read again now, and put back from that.
+          now = await read();
+          const order = typeof now.loop_stop === 'number' && before.loop_start >= now.loop_stop ? ['loop_stop', 'loop_start'] : ['loop_start', 'loop_stop'];
+          for (const n of [...order, 'looping', 'play_start']) await put(now, n);
+        } catch {
+          // Putting the selection and loop back is a nicety; the comp change stands either way.
+        }
+      }
+    }
+  },
+
   async buildComp(session, track, lane, segments, options = {}) {
     await AddOnLogic.loadTakes(session, segments);
     const state = await AddOnLogic.warpState(session, track, lane, segments);
     await AddOnLogic.prepareComp(session, track, lane);
     AddOnLogic.tellPlan(options, [AddOnLogic.compCounts(session, track, lane, segments, { ...options, ...state })]);
     let n = 0;
-    await session.transaction('Swipe Comp', async () => {
+    await AddOnLogic.keepPlace(session, () => session.transaction('Swipe Comp', async () => {
       n = await AddOnLogic.writeComp(session, track, lane, segments, { ...options, ...state });
       options.onStep?.(AddOnLogic.SAVING);
-    });
+    }));
     return n;
   },
 
@@ -1436,71 +1726,24 @@ const AddOnLogic = {
   },
 
   /**
-   * Make the SDK's mirror of the session cheap to keep, on `store` (luna.store), before anything
-   * loads. Two changes, both inside the page:
+   * Keep the SDK's mirror of the session small, on `store` (luna.store), before anything loads:
+   * the markers under a clip's `warps` are left out of it. Each comp clip copied from a warped take
+   * carries the take's whole warp map, so in a session with warped drum takes the markers were most
+   * of the mirror (649,000 of 1.14 million values in one group). The page reads warps straight from
+   * LUNA when it needs them (see warpMarkers), so it never misses them.
    *
-   * 1. The Store's `forget`, run for every node LUNA reports removed (a clip, a compiled clip, an
-   *    undo entry), scans every value it holds, five times over. A session with warped drum takes
-   *    holds a million or more (each comp clip copied from a warped take carries the take's whole
-   *    warp map), so each removal cost about half a second, a swipe across an eight-track group
-   *    several seconds, and a Clear comp minutes and gigabytes. Here the Store keeps an index of
-   *    which values sit under which node, and `forget` visits only the removed subtree.
-   * 2. With `skipWarpMarkers`, the markers under a clip's `warps` are left out of the mirror (the
-   *    page reads warps straight from LUNA when it needs them; see warpMarkers). They were most of
-   *    its size.
+   * (Swipe Comping 0.2.4 also gave the SDK's Store an index so that dropping a removed clip didn't
+   * scan the whole mirror. The SDK does that itself since 3.1.2 Update 2, so that part is gone.)
    *
    * Returns false, changing nothing, if the Store isn't shaped as expected.
    */
-  indexStore(store, { skipWarpMarkers = true } = {}) {
+  indexStore(store) {
     if (!store || store.swipeIndexed) return !!store?.swipeIndexed;
-    const ok = store.cells instanceof Map && store.confirmed instanceof Map && store.childCells instanceof Map
-      && store.loaded instanceof Map && store.propertied instanceof Set
-      && ['forget', 'apply', 'applyEvent'].every((f) => typeof store[f] === 'function');
-    if (!ok) return false;
-    const kids = new Map();   // node path -> Set of child node paths
-    const keysOf = new Map(); // node path -> Set of its property keys (`${node}/${name}`), in cells and confirmed
-    const parentOf = (p) => { const i = p.lastIndexOf('/'); return i > 0 ? p.slice(0, i) : i === 0 && p.length > 1 ? '/' : undefined; };
-    const register = (n) => {
-      if (kids.has(n)) return;
-      kids.set(n, new Set());
-      const up = parentOf(n);
-      if (up !== undefined) { register(up); kids.get(up).add(n); }
-    };
-    const addKey = (k) => {
-      const n = parentOf(k);
-      if (n === undefined) return;
-      register(n);
-      let s = keysOf.get(n);
-      if (!s) keysOf.set(n, (s = new Set()));
-      s.add(k);
-    };
-    class KeyMap extends Map { set(k, v) { if (!this.has(k)) addKey(k); return super.set(k, v); } }
-    class NodeMap extends Map { set(k, v) { if (!this.has(k)) register(k); return super.set(k, v); } }
-    class NodeSet extends Set { add(k) { if (!this.has(k)) register(k); return super.add(k); } }
-    store.cells = new KeyMap(store.cells);
-    store.confirmed = new KeyMap(store.confirmed);
-    store.childCells = new NodeMap(store.childCells);
-    store.loaded = new NodeMap(store.loaded);
-    store.propertied = new NodeSet(store.propertied);
-    store.forget = function forget(nodePath) {
-      const stack = [nodePath];
-      while (stack.length) {
-        const n = stack.pop();
-        const ks = keysOf.get(n);
-        if (ks) { for (const k of ks) { this.cells.delete(k); this.confirmed.delete(k); } keysOf.delete(n); }
-        this.childCells.delete(n); this.loaded.delete(n); this.propertied.delete(n);
-        const c = kids.get(n);
-        if (c) { for (const x of c) stack.push(x); kids.delete(n); }
-      }
-      const up = parentOf(nodePath);
-      if (up !== undefined) kids.get(up)?.delete(nodePath);
-    };
-    if (skipWarpMarkers) {
-      const marker = /\/clips\/[^/]+\/warps\/[^/]/;
-      const apply = store.apply, applyEvent = store.applyEvent;
-      store.apply = function (path, ...rest) { if (!marker.test(path)) return apply.call(this, path, ...rest); };
-      store.applyEvent = function (event) { if (!marker.test(event?.path ?? '')) return applyEvent.call(this, event); };
-    }
+    if (!['apply', 'applyEvent'].every((f) => typeof store[f] === 'function')) return false;
+    const marker = /\/clips\/[^/]+\/warps\/[^/]/;
+    const apply = store.apply, applyEvent = store.applyEvent;
+    store.apply = function (path, ...rest) { if (!marker.test(path)) return apply.call(this, path, ...rest); };
+    store.applyEvent = function (event) { if (!marker.test(event?.path ?? '')) return applyEvent.call(this, event); };
     store.swipeIndexed = true;
     return true;
   },
@@ -1553,10 +1796,10 @@ const AddOnLogic = {
     const raise = AddOnLogic.keepsOnTop(session, lead);
     AddOnLogic.tellPlan(options, all.map((m) => AddOnLogic.compCounts(session, m.track, m.lane, m.list, { ...options, raise, ...m.state })));
     options.onStep?.('Building the comp...');
-    await session.transaction('Swipe Comp', async () => {
+    await AddOnLogic.keepPlace(session, () => session.transaction('Swipe Comp', async () => {
       for (const m of all) await AddOnLogic.writeComp(session, m.track, m.lane, m.list, { ...options, raise, ...m.state });
       options.onStep?.(AddOnLogic.SAVING);
-    });
+    }));
     return all.map((m) => m.lane);
   },
 

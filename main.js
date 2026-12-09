@@ -4,9 +4,10 @@
 
 const $ = (id) => document.getElementById(id);
 const L = AddOnLogic;
-const GUTTER = 150, MARKS_H = 18, BAR_H = 22, COMP_H = 72, SIL_H = 26, LANE_H = 60, CLIP_HEAD = 15;
+const GUTTER = 150, MARKS_H = 18, BAR_H = 22, SIL_H = 26, CLIP_HEAD = 15;
+let COMP_H = 72;                    // the comp row; its own height, set by dragging its lower edge
 const RULER_H = MARKS_H + BAR_H;    // LUNA's markers, then the bar numbers
-const SIL_TOP = RULER_H + COMP_H;   // the Silence strip, pinned under the comp row
+let SIL_TOP = RULER_H + COMP_H;     // the Silence strip, pinned under the comp row
 
 // The working build can be installed in LUNA beside the release, under an id of its own containing
 // "testing" (LUNA serves an Add On's page from a host named after its id): it says so on the page.
@@ -18,21 +19,80 @@ if (/testing/i.test(location.host)) {
   document.body.append(tag);
 }
 
+// After an update installs while this page is open (the Update button is on this page), the page
+// still runs the code it loaded with. Leaving it for LUNA's Timeline and coming back loads the new
+// one (LUNA unloads a full page whenever it is left, unlike a side panel, which it keeps loaded
+// while closed). So the page looks at the installed version every 15 s and, once it has changed,
+// offers "Reload for <version>" where the Update button was.
+function watchInstalled(id, mine, value) {
+  const up = $('update');
+  const check = async () => {
+    const now = value(await luna.raw.get(`/gui/add_ons/${id}/version`).catch(() => undefined));
+    if (typeof now !== 'string' || !now || now === mine) return;
+    clearInterval(timer);
+    up.textContent = `Reload for ${now}`;
+    up.title = `Swipe Comping ${now} is installed; this page is still ${mine}. Reload it to use ${now} (or go to the Timeline and back).`;
+    up.hidden = false;
+    up.disabled = false;
+    up.onclick = () => { if (!busy) location.reload(); };
+  };
+  const timer = setInterval(() => void check(), 15000);
+  window.checkInstalled = check;   // for a test
+}
+
 // The installed version at the right of the header, so people can tell whether they have the
 // latest, and an Update button when LUNA's Add On showcase lists a newer release of this Add On
 // (LUNA reads the repo's latest release; its install_add_on downloads that and asks the user to
 // replace this one). A test build says so instead, and skips the check.
+// What's new in this release (L.WHATS_NEW): shown once, the first time this version opens on this
+// computer, and any time from the version at the top right. Which version's list was last seen is
+// kept in LUNA's preferences (it belongs to this computer, and an update empties the page's own
+// browser storage), with the browser storage as a fallback.
+const SEEN = 'whatsNewSeen', PREFS_CONTEXT = 'com.neilsattin.swipe_comp';
+function showWhatsNew(onClose) {
+  const w = L.WHATS_NEW;
+  $('wnTitle').textContent = `What's new in Swipe Comping ${w.version}`;
+  $('wnList').replaceChildren(...w.items.map(([head, text]) => {
+    const li = document.createElement('li'), b = document.createElement('b');
+    b.textContent = `${head}. `;
+    li.append(b, keyNames(text));
+    return li;
+  }));
+  $('whatsNew').hidden = false;
+  $('wnClose').onclick = () => { $('whatsNew').hidden = true; onClose?.(); };
+}
+$('version').onclick = () => showWhatsNew();
+$('version').title = "What's new in this version";
+async function whatsNewOnce(mine) {
+  if (L.WHATS_NEW.version !== mine) return;   // a list written for another release is never shown on its own
+  const prefs = luna.preferences?.context?.(PREFS_CONTEXT);
+  let seen;
+  try { seen = prefs ? await prefs.get(SEEN) : undefined; } catch { seen = undefined; }
+  if (seen === undefined || seen === null) { try { seen = localStorage.getItem(PREFS_CONTEXT + '.' + SEEN) ?? undefined; } catch { seen = undefined; } }
+  if (seen === mine) return;
+  showWhatsNew(() => {
+    prefs?.set(SEEN, mine).catch(() => {});
+    try { localStorage.setItem(PREFS_CONTEXT + '.' + SEEN, mine); } catch { /* LUNA's preferences hold it */ }
+  });
+}
+
 async function showVersion() {
   const el = $('version'), up = $('update');
-  if (/testing/i.test(location.host)) { el.textContent = 'test build'; return; }
+  if (/testing/i.test(location.host)) {
+    el.textContent = `Swipe Comping test build${window.TEST_BUILD ? ` (${window.TEST_BUILD})` : ''}`;
+    return;
+  }
   const value = (r) => (r && typeof r === 'object' ? r.value : r);
   try {
     const id = (await luna.gui.thisInstance().catch(() => undefined))?.addOnId ?? L.STORE;
     const mine = value(await luna.raw.get(`/gui/add_ons/${id}/version`).catch(() => undefined));
     const latest = value(await luna.raw.get(`/gui/showcase/add_ons/${id}/version`).catch(() => undefined));
     if (typeof mine === 'string' && mine) {
-      el.textContent = `v${mine}`;
-      el.title = `Swipe Comping ${mine}`;
+      // Named in full, so anyone asked "which version are you on?" can read it off the page.
+      el.textContent = `Swipe Comping ${mine}`;
+      el.title = `This is Swipe Comping ${mine} (mention it when reporting a problem). Click to see what's new.`;
+      watchInstalled(id, mine, value);
+      void whatsNewOnce(mine);
     }
     if (!L.isNewerVersion(latest, mine)) return;
     up.textContent = `Update to ${latest}`;
@@ -130,22 +190,53 @@ let uneven = [];         // [{ track, count }]: every grouped track, when their 
 let leadTakeCount = 0;
 let groupOffs = [];
 let groupMode = 'none';  // 'edit' (LUNA links edits: comp only together), 'ask' (the user chooses), 'none'
-let groupKey = '';       // the group's tracks (ids, sorted): where the 'ask' answer is kept
 let groupNamesShown = [];
 let groupInfo = [];      // this track's LUNA groups, from groupsOf: which link Mix (and so solo)
 const groupName = () => (groupNamesShown.length ? groupNamesShown.join(' + ') : 'the group');
 
-// The answers to "comp the group together, or this track alone?", per set of grouped tracks
-// (true: together). Kept in this browser only; without them the page asks again.
-const CHOICE_KEY = 'com.neilsattin.swipe_comp.groupChoice';
-let groupChoices = {};
-try { groupChoices = JSON.parse(localStorage.getItem(CHOICE_KEY) ?? '{}') ?? {}; } catch { groupChoices = {}; }
-function chooseGroup(together) {
-  groupChoices[groupKey] = together;
-  try { localStorage.setItem(CHOICE_KEY, JSON.stringify(groupChoices)); } catch { /* asked again next time */ }
-  afterGroupChange();
+// The view settings (lane height, comp row height, waveform height) and a group's "comp together?"
+// answer live in the session, in the page's session storage, outside the undo history: per track,
+// and per LUNA group when comping one (L.viewRecord), so a single vocal and a drum group each keep
+// their own. Never set: the defaults. They outlast updates of the Add On, which start each install
+// with fresh, empty browser storage.
+let LANE_H = L.LANE_DEFAULT;   // every take lane (and grouped track's comp row): drag the lower edge of any, in the name column
+let groupRecord = '';           // this track's group's record (L.viewRecord), when it is in one
+let viewShown = '';             // the record the view settings were last taken from
+const storeValue = (record, field) => (session && record ? L.store(session).value(record, field).value : undefined);
+const together = () => storeValue(groupRecord, 'together');
+function chooseGroup(on) {
+  if (!session || !groupRecord) return;
+  L.keepInSession(session, groupRecord, 'together', on).catch((e) => setStatus(e.message ?? String(e), 'error')).finally(afterGroupChange);
 }
-const groupActive = () => mates.length > 0 && (groupMode === 'edit' || groupChoices[groupKey] === true);
+/** The record whose view settings apply now: the group's while comping it together, else the track's. */
+const viewRecordNow = () => (groupActive() && groupRecord ? groupRecord : track?.id ?? '');
+/** Take the view settings from the record that applies now, when that changed (or `force`). */
+function applyView(force = false) {
+  const rec = viewRecordNow();
+  if (!session || !rec || (!force && rec === viewShown)) return;
+  viewShown = rec;
+  const v = L.readView(storeValue(rec, 'view'));
+  LANE_H = v.laneHeight;
+  COMP_H = v.compHeight;
+  SIL_TOP = RULER_H + COMP_H;
+  waveZoom = v.waveHeight;
+  scheduleGather();
+  schedulePaint();
+}
+/** Save the view settings to the record that applies now, a moment after the last change, and
+ *  never in the middle of a comp change. */
+let viewSaveTimer;
+function saveViewSoon() {
+  clearTimeout(viewSaveTimer);
+  viewSaveTimer = setTimeout(() => {
+    if (busy) { saveViewSoon(); return; }
+    const rec = viewRecordNow();
+    if (!session || !rec) return;
+    L.keepInSession(session, rec, 'view', { laneHeight: LANE_H, compHeight: COMP_H, waveHeight: waveZoom ?? null })
+      .catch((e) => trace('view settings:', e.message ?? e));
+  }, 400);
+}
+const groupActive = () => mates.length > 0 && (groupMode === 'edit' || together() === true);
 /** A linked group whose takes don't match: the page comps nothing until that's fixed. */
 const groupBlocked = () => groupMode === 'edit' && uneven.length > 0;
 
@@ -207,7 +298,7 @@ async function refreshGroup() {
   if (forTrack !== track) return;   // the track changed while LUNA answered
   const check = L.groupTakeCheck(session, forTrack, found);
   groupMode = found.length ? plan.mode : 'none';
-  groupKey = [forTrack.id, ...found.map((t) => t.id)].sort().join(',');
+  groupRecord = found.length ? L.viewRecord(forTrack.id, { groupUids: plan.uids, memberIds: found.map((t) => t.id) }) : '';
   groupNamesShown = plan.names;
   groupInfo = groups;
   leadTakeCount = check.lead;
@@ -221,6 +312,7 @@ async function refreshGroup() {
 }
 /** Repaint everything the group's state shows, and fetch grouped tracks' waveforms when they're newly shown. */
 function afterGroupChange() {
+  applyView();   // the group's settings while comping it together, else the track's
   paintGroup();
   paintBlock();
   if (!busy) setStatus(summary());
@@ -378,6 +470,37 @@ function fit() {
   schedulePaint();
 }
 
+// The waveform height on this page, set with Option-Cmd-] and [ or Option+scroll: LUNA's own waveform zoom
+// until it is set here, then the page's own, kept on this computer (L.openWaveZoom). LUNA's own
+// zoom reaches the page only when LUNA saves its settings, so the page doesn't follow it after that.
+let waveZoom;
+function stepWave(up) {
+  waveZoom = L.stepWaveZoom(waveZoom ?? session.context.waveformZoom.value ?? 1, up);
+  saveViewSoon();
+  const f = waveZoom >= 1 ? `×${waveZoom}` : `×1/${Math.round(1 / waveZoom)}`;
+  setStatus(keyNames(`Waveform height ${f} (Option-Cmd-] taller, Option-Cmd-[ shorter, or Option+scroll)`));
+  scheduleGather();
+}
+
+// Open where LUNA's Timeline was working (AddOnLogic.openView): LUNA's zoom, around the selection,
+// the loop or the playhead. Fits the takes when that says nothing useful.
+function lunaView() {
+  const c = session.context, num = (v) => (typeof v === 'number' ? v : undefined);
+  const sa = num(c.selectionStart?.value), sb = num(c.selectionStop?.value);
+  const v = L.openView({
+    pxPerTick: num(c.pixelsPerTick?.value),
+    widthPx: widthCss() - GUTTER,
+    selection: sa !== undefined && sb !== undefined ? { start: sa, stop: sb } : undefined,
+    loop: L.isLooping(session) ? L.loopRange(session) : undefined,
+    playhead: num(session.transport.playStart.value),
+    extent: L.extent(takes),
+  });
+  if (!v) { fit(); return; }
+  view = v;
+  scheduleGather();
+  schedulePaint();
+}
+
 function zoom(factor, around) {
   const c = around ?? (view.start + view.end) / 2, span0 = view.end - view.start;
   const span = Math.max(Luna.QUARTER_NOTE, span0 * factor), f = (c - view.start) / span0;
@@ -408,7 +531,7 @@ async function gather() {
   if (!t.tempoLoaded) return;
   const w = Math.max(1, widthCss() - GUTTER);
   const kind = Luna.kindForScale(((t.seconds(view.end) - t.seconds(view.start)) * 1e9) / w);
-  const zoomGain = session.context.waveformZoom.value ?? 1;
+  const zoomGain = waveZoom ?? session.context.waveformZoom.value ?? 1;
   const lanes = new Map();
   // Comping a group, the grouped tracks' takes too: their header rows draw their comps from them.
   const mateTakes = groupActive() ? mates.flatMap((m) => L.takesOf(session, m.track)) : [];
@@ -642,6 +765,7 @@ function paintTop(grid) {
   ctx.fillRect(0, 0, W, RULER_H);
   ctx.fillStyle = UI.sep;
   ctx.fillRect(0, MARKS_H, W, 1);
+  paintLoopBand(ctx, W);
   ctx.fillStyle = '#3c3c3c';
   for (const l of grid) if (l.level === 1) ctx.fillRect(Math.round(l.x), RULER_H - 5, 1, 5);
   ctx.font = '11px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif';
@@ -653,6 +777,13 @@ function paintTop(grid) {
     if (named) { ctx.fillStyle = '#b5b5b5'; ctx.fillText(String(bar), bx + 4, MARKS_H + BAR_H / 2 + 0.5); }
   }
   paintMarkerTags(ctx, W);
+  paintLoopOffTag(ctx, W);
+  ctx.font = '11px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#9a9a9a';
+  ctx.fillText(fitText(ctx, 'Swipe to set loops', GUTTER - 16), 10, MARKS_H + BAR_H / 2 + 0.5);
+  const raiseTop = `${RULER_H + Math.max(18, COMP_H - 30)}px`;   // "Move to top" sits low in the comp row's name
+  if ($('raise').style.top !== raiseTop) $('raise').style.top = raiseTop;
   // Comp row: each section a clip from its take, as LUNA will draw the SwipeComp playlist.
   const top = RULER_H, h = COMP_H, list = shownSegments();
   ctx.fillStyle = UI.lane;
@@ -688,8 +819,71 @@ function paintTop(grid) {
   label(ctx, compLane?.name.value ?? L.COMP_NAME, top, h, !!compLane && session.playlistFor(track) === compLane, '#F7C449',
     { sub: groupActive() ? track.name.value ?? '' : '' });
   paintSilence(ctx, list, W);
+  drawLoopTint(ctx, RULER_H, COMP_H + SIL_H, W);
   drawMarkerLines(ctx, MARKS_H, BAR_H + COMP_H + SIL_H);
 }
+
+// The loop: LUNA's loop range as a band on the bar numbers (green while looping, grey when looping
+// is off), and a faint wash with edge lines down through the comp and the takes while looping.
+// Drag across the bar numbers to set one; drag its ends to change it, or its middle to move it.
+const LOOP = { on: 'rgba(86, 176, 132, 0.55)', off: 'rgba(150, 150, 150, 0.28)', offHover: 'rgba(170, 170, 170, 0.45)', edge: '#62c494', edgeOff: '#8a8a8a', wash: 'rgba(98, 196, 148, 0.07)', line: 'rgba(98, 196, 148, 0.55)' };
+let loopPreview;   // { start, stop } while a loop drag is under way
+let loopHover = false;   // the pointer is over a loop range while looping is off: it brightens
+function loopShown() {
+  if (!session) return undefined;
+  if (loopPreview) return { ...loopPreview, on: true };
+  const r = L.loopRange(session);
+  return r && { ...r, on: session.transport.looping.value === true };
+}
+function paintLoopBand(ctx, W) {
+  const r = loopShown();
+  if (!r) return;
+  const a = Math.max(GUTTER, x(r.start)), b = Math.min(W, x(r.stop));
+  if (b <= a) return;
+  ctx.fillStyle = r.on ? LOOP.on : loopHover ? LOOP.offHover : LOOP.off;
+  ctx.fillRect(a, MARKS_H + 1, b - a, BAR_H - 1);
+  ctx.fillStyle = r.on ? LOOP.edge : LOOP.edgeOff;
+  if (x(r.start) >= GUTTER) ctx.fillRect(Math.round(x(r.start)), MARKS_H + 1, 2, BAR_H - 1);
+  if (x(r.stop) <= W) ctx.fillRect(Math.round(x(r.stop)) - 2, MARKS_H + 1, 2, BAR_H - 1);
+}
+// Looping off, the range is still LUNA's play range (playback stops at its end): a tag in it says
+// a click clears it, as a click on LUNA's own ruler does. Drawn over the bar numbers.
+function paintLoopOffTag(ctx, W) {
+  const r = loopShown();
+  if (!r || r.on) return;
+  const a = Math.max(GUTTER, x(r.start)), b = Math.min(W, x(r.stop));
+  ctx.font = '600 10.5px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif';
+  ctx.textBaseline = 'middle';
+  const text = 'Loop off · click to clear', w = ctx.measureText(text).width;
+  if (b - a < w + 20) return;
+  const tx = Math.round(a + 6), top = MARKS_H + 3, h = BAR_H - 6;
+  ctx.fillStyle = loopHover ? 'rgba(20, 20, 20, 0.92)' : 'rgba(28, 28, 28, 0.85)';
+  ctx.fillRect(tx, top, w + 12, h);
+  ctx.fillStyle = loopHover ? '#ffffff' : '#d6d6d6';
+  ctx.fillText(text, tx + 6, MARKS_H + BAR_H / 2 + 0.5);
+}
+function drawLoopTint(ctx, top, h, W) {
+  const r = loopShown();
+  if (!r?.on) return;
+  const a = Math.max(GUTTER, x(r.start)), b = Math.min(W, x(r.stop));
+  if (b <= a) return;
+  ctx.fillStyle = LOOP.wash;
+  ctx.fillRect(a, top, b - a, h);
+  ctx.fillStyle = LOOP.line;
+  if (x(r.start) >= GUTTER) ctx.fillRect(Math.round(x(r.start)), top, 1, h);
+  if (x(r.stop) <= W) ctx.fillRect(Math.round(x(r.stop)), top, 1, h);
+}
+const inBars = (py) => py >= MARKS_H && py < RULER_H;
+/** What a press at `px` on the bar numbers takes hold of: an end of the loop, its middle, or nothing. */
+function loopHit(px) {
+  const r = loopShown();
+  if (!r) return undefined;
+  const a = x(r.start), b = x(r.stop), da = Math.abs(px - a), db = Math.abs(px - b);
+  if (Math.min(da, db) <= 5) return da <= db ? 'start' : 'stop';
+  return px > a && px < b ? 'move' : undefined;
+}
+const LOOP_TIP = 'Click to move the playhead. Drag across the bar numbers to set a loop; drag its ends to change it, or its middle to move it.';
+const LOOP_OFF_TIP = 'Looping is off, but this range is still set (LUNA stops playback at its end). Click to clear it (the playhead moves here, as on LUNA\'s ruler). Drag its ends or middle to change it; Loop turns looping back on.';
 
 // LUNA's markers: a tag in each marker's own colour on the ruler, named as in LUNA's Timeline,
 // and a thin line in that colour down through the comp and the takes. A click on a tag moves
@@ -924,6 +1118,7 @@ function paintTakes(grid) {
     label(ctx, name, top, LANE_H, session.playlistFor(row.track) === take, hue(lead.id),
       { sub: group ? row.track.name.value ?? '' : '', bg: row.mate ? '#333333' : undefined });
   });
+  drawLoopTint(ctx, 0, H, W);
   drawMarkerLines(ctx, 0, H);
 }
 
@@ -1335,7 +1530,7 @@ for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click',
 
 // ── warps: the heads-up, the warning, a comp behind its takes ─────────────────────────────
 // Say up front, once per track, what happens to warps when a track with
-// warped takes is comped, and let him proceed or not; warn once per track, front and center, the
+// warped takes is comped, and let the user proceed or not; warn once per track, front and center, the
 // first time a swipe would replace warps made on the comp itself, and then never again there.
 
 // A box mid-page that asks, with two buttons; it covers the page until answered. Escape is "no".
@@ -1580,7 +1775,23 @@ function endDrag() {
 
 // On a take row `drag.take` is the take the comp list knows: this track's take, or, on a grouped
 // track's row, the take of this track it matches (`drag.track` is the row's own track).
+// The lower edge of a take lane (or a grouped track's comp row), in the name column: where a drag
+// sets the height of them all.
+function laneEdgeAt(e) {
+  if (localX(e, takesCanvas) >= GUTTER) return undefined;
+  const y = localY(e, takesCanvas), rows = rowsOf(), sized = (r) => r.kind === 'take' || r.kind === 'mate';
+  const i = rows.findIndex((r) => sized(r) && Math.abs(y - (r.top + r.h)) <= 4);
+  if (i < 0) return undefined;
+  const k = rows.slice(0, i).filter(sized).length;
+  return { k, fixed: rows[i].top - k * LANE_H };
+}
+let laneDragEnded = 0;   // a drag on a name's edge ends with a click on the name: not a click to hear the take
+
 takesCanvas.addEventListener('pointerdown', (e) => {
+  if (track && e.button === 0) {
+    const edge = laneEdgeAt(e);
+    if (edge) { drag = { kind: 'laneHeight', ...edge }; takesCanvas.setPointerCapture(e.pointerId); return; }
+  }
   if (!track || blocked() || e.button !== 0) return;   // during the waveform pass the swipe goes ahead; commit waits for it
   const px = localX(e, takesCanvas), row = rowAt(e);
   if (!row || px < GUTTER || row.kind === 'leadHead') return;   // clicks on a name are handled by click / dblclick below
@@ -1601,13 +1812,18 @@ takesCanvas.addEventListener('pointermove', (e) => {
   if (!drag) {
     const row = rowAt(e);
     const over = track && row && px >= GUTTER && !blocked() && row.kind !== 'leadHead' && (row.kind === 'mate' ? edgeAt(px) : edgeAt(px, row.lead.id));
-    takesCanvas.style.cursor = over ? EDGE_CURSOR : track && row && px < GUTTER ? 'pointer' : '';
+    takesCanvas.style.cursor = over ? EDGE_CURSOR : track && laneEdgeAt(e) ? 'ns-resize' : track && row && px < GUTTER ? 'pointer' : '';
     const chip = track && soloChipAt(e);
     const tip = !chip ? '' : chip === track ? `Solo ${track.name.value} (the same as Solo at the top)`
       : L.soloLinked(groupInfo, chip.id)
         ? `${chip.name.value} solos together with ${track.name.value}: its group has Mix on in LUNA`
         : `Solo ${chip.name.value} too, or take it out of the solo`;
     if (takesCanvas.title !== tip) takesCanvas.title = tip;
+    return;
+  }
+  if (drag.kind === 'laneHeight') {
+    const h = L.laneHeightAt(localY(e, takesCanvas), drag.fixed, drag.k);
+    if (h !== LANE_H) { LANE_H = h; schedulePaint(); }
     return;
   }
   if (drag.kind === 'edge') { moveEdgeDrag(px); return; }
@@ -1624,6 +1840,7 @@ takesCanvas.addEventListener('pointermove', (e) => {
 
 takesCanvas.addEventListener('pointerup', (e) => {
   if (!drag) return;
+  if (drag.kind === 'laneHeight') { drag = undefined; laneDragEnded = performance.now(); saveViewSoon(); schedulePaint(); return; }
   if (drag.kind === 'edge') { endDrag(); return; }
   const d = drag, px = localX(e, takesCanvas);
   if (!preview && Math.abs(px - d.x0) < 4) {
@@ -1654,6 +1871,7 @@ takesCanvas.addEventListener('pointercancel', () => { drag = undefined; preview 
 let nameClickTimer;
 takesCanvas.addEventListener('click', (e) => {
   if (!track || localX(e, takesCanvas) >= GUTTER) return;
+  if (performance.now() - laneDragEnded < 400) return;   // the end of a lane height drag
   const chip = soloChipAt(e);
   if (chip) {
     // A small Solo: this track's always; a grouped track's adds it to the solo or takes it out,
@@ -1682,7 +1900,7 @@ takesCanvas.addEventListener('click', (e) => {
   }, 250);
 });
 takesCanvas.addEventListener('dblclick', (e) => {
-  if (!track || localX(e, takesCanvas) >= GUTTER || soloChipAt(e)) return;
+  if (!track || localX(e, takesCanvas) >= GUTTER || soloChipAt(e) || laneEdgeAt(e)) return;
   clearTimeout(nameClickTimer);
   const row = rowAt(e);
   if (!row) return;
@@ -1737,14 +1955,22 @@ function startRename(take, top) {
   input.onblur = () => void finish(true);
 }
 
+const compEdgeAt = (px, py) => px < GUTTER && Math.abs(py - SIL_TOP) <= 4;   // the comp row's lower edge, in its name
 topCanvas.addEventListener('pointerdown', (e) => {
   if (!track || e.button !== 0) return;
   const px = localX(e, topCanvas), py = localY(e, topCanvas);
+  if (compEdgeAt(px, py)) { drag = { kind: 'compHeight' }; topCanvas.setPointerCapture(e.pointerId); return; }
   const inComp = py >= RULER_H && py < SIL_TOP, inSilence = py >= SIL_TOP;
   if (px < GUTTER) { if (inComp && compLane) void audition(compLane); return; }
   if (inSilence && markAt(px, py)) { tidyOpen = true; tidyShown = ''; schedulePaint(); return; }
   const tag = tagAt(px, py);
-  if (tag) { void session.transport.seek(Math.max(0, Math.round(tag.m.location.value))); return; }
+  if (tag) { moveHead(tag.m.location.value); return; }
+  if (inBars(py)) {
+    const range = L.loopRange(session), hit = range && loopHit(px);
+    drag = { kind: 'loop', mode: hit ?? 'new', x0: px, t0: tickAt(px), range };
+    topCanvas.setPointerCapture(e.pointerId);
+    return;
+  }
   if (inSilence) {
     if (blocked()) return;
     drag = { kind: 'silence', x0: px, t0: tickAt(px) };
@@ -1753,14 +1979,33 @@ topCanvas.addEventListener('pointerdown', (e) => {
   }
   const edge = inComp && !blocked() && edgeAt(px);
   if (edge) { beginEdgeDrag(e, topCanvas, edge); return; }
-  void session.transport.seek(Math.max(0, Math.round(tickAt(px))));
+  moveHead(tickAt(px));
 });
+function moveHead(tick) {
+  L.moveHead(session, tick).catch((e) => setStatus(e.message ?? String(e), 'error'));
+}
 topCanvas.addEventListener('pointermove', (e) => {
   const px = localX(e, topCanvas), py = localY(e, topCanvas);
   if (!drag) {
-    const tag = track && px >= GUTTER ? tagAt(px, py) : undefined, tip = tag ? markerTip(tag.m) : '';
+    const tag = track && px >= GUTTER ? tagAt(px, py) : undefined, bars = !!track && px >= GUTTER && inBars(py);
+    const hold = bars ? loopHit(px) : undefined, offRange = hold === 'move' && loopShown()?.on === false;
+    const tip = tag ? markerTip(tag.m) : offRange ? LOOP_OFF_TIP : bars ? LOOP_TIP : '';
     if (topCanvas.title !== tip) topCanvas.title = tip;
-    topCanvas.style.cursor = !track || px < GUTTER ? '' : tag || markAt(px, py) ? 'pointer' : py >= RULER_H && py < SIL_TOP && !blocked() && edgeAt(px) ? EDGE_CURSOR : '';
+    if (offRange !== loopHover) { loopHover = offRange; schedulePaint(); }
+    topCanvas.style.cursor = !track ? '' : px < GUTTER ? (compEdgeAt(px, py) ? 'ns-resize' : '') : tag || markAt(px, py) || offRange ? 'pointer' : hold === 'move' ? 'grab' : hold ? 'ew-resize' : py >= RULER_H && py < SIL_TOP && !blocked() && edgeAt(px) ? EDGE_CURSOR : '';
+    return;
+  }
+  if (drag.kind === 'compHeight') {
+    const h = L.compHeightAt(py, RULER_H);
+    if (h !== COMP_H) { COMP_H = h; SIL_TOP = RULER_H + COMP_H; schedulePaint(); }
+    return;
+  }
+  if (drag.kind === 'loop') {
+    if (!drag.moved && Math.abs(px - drag.x0) < 4) return;
+    drag.moved = true;
+    loopPreview = L.loopDrag(drag.mode, drag.range, drag.t0, tickAt(px), { snap: snapTick });
+    topCanvas.style.cursor = drag.mode === 'move' ? 'grabbing' : 'ew-resize';
+    schedulePaint();
     return;
   }
   if (drag.kind === 'edge') { moveEdgeDrag(px); return; }
@@ -1773,6 +2018,19 @@ topCanvas.addEventListener('pointermove', (e) => {
   }
 });
 topCanvas.addEventListener('pointerup', (e) => {
+  if (drag?.kind === 'compHeight') { drag = undefined; saveViewSoon(); schedulePaint(); return; }
+  if (drag?.kind === 'loop') {
+    const d = drag, want = loopPreview;
+    drag = undefined;
+    topCanvas.style.cursor = '';
+    if (!d.moved) { moveHead(d.t0); return; }   // a click on the bar numbers moves the playhead
+    if (!want) { loopPreview = undefined; schedulePaint(); return; }
+    // The band stays where it was dropped until LUNA has the new loop points.
+    L.setLoop(session, want.start, want.stop)
+      .catch((err) => setStatus(err.message ?? String(err), 'error'))
+      .finally(() => { if (loopPreview === want) loopPreview = undefined; schedulePaint(); });
+    return;
+  }
   if (drag?.kind === 'edge') { endDrag(); return; }
   if (drag?.kind !== 'silence') return;
   if (!preview) {
@@ -1786,10 +2044,21 @@ topCanvas.addEventListener('pointerup', (e) => {
   }
   endDrag();
 });
-topCanvas.addEventListener('pointercancel', () => { drag = undefined; preview = undefined; schedulePaint(); });
+topCanvas.addEventListener('pointercancel', () => { drag = undefined; preview = undefined; loopPreview = undefined; schedulePaint(); });
+topCanvas.addEventListener('pointerleave', () => { if (loopHover) { loopHover = false; schedulePaint(); } });
 
+let waveWheel = 0, waveWheelAt = 0;
 function onWheel(e) {
   if (!track) return;
+  if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    // Option+scroll: the waveforms taller (scrolling up) or shorter, a step per 80 px of scroll.
+    e.preventDefault();
+    if (e.timeStamp - waveWheelAt > 400) waveWheel = 0;
+    waveWheelAt = e.timeStamp;
+    waveWheel += Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    while (Math.abs(waveWheel) >= 80) { stepWave(waveWheel < 0); waveWheel -= Math.sign(waveWheel) * 80; }
+    return;
+  }
   if (e.ctrlKey || e.metaKey) {
     e.preventDefault();
     zoom(Math.exp(e.deltaY * 0.01), tickAt(localX(e, $('top'))));
@@ -1836,7 +2105,7 @@ function paintNotice() {
       noticeFix = () => commit(next, { ...opts, force: true, replaceForeign: true });
       altLabel = 'Cancel my change';
       noticeAlt = () => { held = undefined; paintNotice(); schedulePaint(); };
-    } else if (groupMode === 'ask' && mates.length && groupChoices[groupKey] === undefined) {
+    } else if (groupMode === 'ask' && mates.length && together() === undefined) {
       // In a group that doesn't link edits: ask once (per set of tracks) whether to comp it together.
       const n = mates.length;
       text = `${track.name.value} is in ${groupName()} with ${n} other track${n === 1 ? '' : 's'}, but its edit grouping is off in LUNA. Comp the whole group together, or just this track?`;
@@ -1924,17 +2193,25 @@ for (const [id, get] of [['noticeFix', () => noticeFix], ['noticeAlt', () => not
 function paintTransport() {
   paintNotice();
   const playing = session?.transport.playing.value === true, soloed = track?.solo?.on === true;
-  const play = $('play'), solo = $('solo');
+  const play = $('play'), solo = $('solo'), loop = $('loop');
   const text = playing ? '■ Stop' : '▶ Play';
   if (play.textContent !== text) play.textContent = text;
   play.classList.toggle('on', playing);
   solo.classList.toggle('on', soloed);
   solo.disabled = !track;
+  loop.classList.toggle('on', !!session && L.isLooping(session));
+  loop.disabled = !track;
 }
 $('play').onclick = async () => {
   if (!session) return;
   if (!session.transport.playing.value) await quietPass();   // no take switched in while it plays
   L.playOrStop(session, view.start, view.end).catch((e) => setStatus(e.message ?? String(e), 'error'));
+};
+$('loop').onclick = () => {
+  if (!session || !track) return;
+  L.toggleLoop(session, current(), session.transport.tick)
+    .then((r) => { if (r === 'none') setStatus('Nothing to loop yet: drag across the bar numbers to set a loop, or put the playhead in a comp section.'); })
+    .catch((e) => setStatus(e.message ?? String(e), 'error'));
 };
 $('solo').onclick = () => { if (track) quietPass().then(() => track.solo.toggle()).catch((e) => setStatus(e.message ?? String(e), 'error')); };
 
@@ -2289,7 +2566,8 @@ async function bindTrack(id, refit) {
   bindClipProps();
   setStatus(summary());
   const grouped = refreshGroup().catch(() => {});
-  if (refit) fit();
+  if (refit === 'luna') lunaView();
+  else if (refit) fit();
   scheduleGather();
   schedulePaint();
   // Waveforms are fetched when a track is opened (or a pass is still owed), never on the refresh
@@ -2339,7 +2617,13 @@ async function bindSession() {
   sessionOffs.push(session.tracks.onChange(() => { fillTrackSelect(); void watchSolos(); }));
   void watchSolos();
   sessionOffs.push(session.transport.location.onChange(schedulePlayhead));
-  for (const p of [session.canUndo, session.canRedo, session.changeCount]) sessionOffs.push(p.onChange(scheduleUndoSteps));
+  for (const p of [session.transport.looping, session.transport.loopStart, session.transport.loopStop]) {
+    sessionOffs.push(p.onChange(() => { paintTransport(); schedulePaint(); }));   // LUNA's loop, set here or in LUNA
+  }
+  // LUNA's newest undo entry (session.undoUid, SDK 3.1.2 Update 2) moves with every new step, undo
+  // and redo. The other three alone missed some: after a swipe the Undo button could still name
+  // the step before it (seen 12/9).
+  for (const p of [session.canUndo, session.canRedo, session.changeCount, session.undoUid].filter(Boolean)) sessionOffs.push(p.onChange(scheduleUndoSteps));
   // Groups switched on or off (the edit context's group selection), or their members changed.
   sessionOffs.push(luna.raw.subscribe(`${session.path}/contexts/main`, scheduleGroup));
   sessionOffs.push(luna.raw.subscribe(`${session.path}/groups`, scheduleGroup, { recursive: true }));
@@ -2351,7 +2635,8 @@ async function bindSession() {
   }));
   paintTransport();
   sessionOffs.push(session.musical.timeline.onChange(scheduleGather));
-  sessionOffs.push(session.context.waveformZoom.onChange(scheduleGather));
+  // The waveform height: the track's or group's once set here, else LUNA's (see stepWave, applyView).
+  sessionOffs.push(session.context.waveformZoom.onChange(() => { if (waveZoom === undefined) scheduleGather(); }));
   for (const p of [session.context.grid, session.context.gridEnable, session.context.property('grid_modifier'), session.context.property('grid_adaptive')]) {
     sessionOffs.push(p.onChange(schedulePaint));   // LUNA's Grid: the lines drawn and what Snap uses
   }
@@ -2359,7 +2644,7 @@ async function bindSession() {
   // Open LUNA's selected track; failing that, the first with takes to swipe between.
   const list = fillTrackSelect(), focused = session.focusedTrack.value;
   const severalTakes = list.find((t) => L.takesOf(session, t).length > 1);
-  await bindTrack((list.find((t) => t === focused) ?? severalTakes ?? list[0])?.id, true);
+  await bindTrack((list.find((t) => t === focused) ?? severalTakes ?? list[0])?.id, 'luna');   // opens where LUNA's Timeline was working
 }
 
 async function connect() {
@@ -2369,9 +2654,8 @@ async function connect() {
       // does not stop LUNA from finishing it. (The long waits once seen here were the page's own
       // copy of the session catching up, not LUNA: see AddOnLogic.indexStore.)
       luna = await Luna.connect({ requestTimeoutMs: 180000 });
-      // Before anything loads: keeps the SDK's copy of the session small and quick to update. With
-      // warped drum takes in a group, a swipe took 39 s and a Clear comp minutes and gigabytes
-      // without it; 3.7 s and 28 s with it.
+      // Before anything loads: keeps the SDK's copy of the session small, leaving out the warp
+      // markers that every comp clip copied from a warped take carries.
       if (!L.indexStore(luna.store)) trace('indexStore: the SDK store is not as expected; left as it is');
       break;
     } catch (e) {
@@ -2380,6 +2664,15 @@ async function connect() {
     }
   }
   void showVersion();
+  // Option-Cmd-] and Option-Cmd-[ (Ctrl-Alt on Windows), LUNA's own waveform zoom keys, step the
+  // page's waveform height, as Option+scroll does. Inside LUNA they reach the page once it has the
+  // keyboard (seen 12/9: each press arrived, aimed at the page's body), and the page claims them.
+  window.addEventListener('keydown', (e) => {
+    if (!e.altKey || !(e.metaKey || e.ctrlKey) || e.shiftKey || (e.code !== 'BracketRight' && e.code !== 'BracketLeft')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (session) stepWave(e.code === 'BracketRight');
+  });
   // LUNA's undo, redo, play and record keys keep working while this page has the focus.
   const keys = Luna.bindShortcuts(luna);
   // Inside LUNA the page leaves keys to LUNA (bindShortcuts installs nothing there). But once the

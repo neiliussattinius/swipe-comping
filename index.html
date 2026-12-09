@@ -23,7 +23,7 @@
     }
     header button:hover { border-color: #8a7458; }
     header button:active:not(:disabled) { transform: translateY(1px); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 0 #0b0907; }
-    header button#play, header button#solo { min-width: 64px; }
+    header button#play, header button#solo, header button#loop { min-width: 64px; }
     header button.on {
       background: linear-gradient(#ffd27a, #e8a93b); color: #2a1c05; border-color: #f0b54a;
       box-shadow: 0 0 10px rgba(232, 169, 59, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.45);
@@ -32,7 +32,17 @@
     header button:disabled:hover { border-color: #5a4d3c; }
     #status { margin-left: auto; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
     #status.busy { color: var(--accent); }
-    #version { color: var(--dim); font-size: 11px; white-space: nowrap; opacity: 0.8; }
+    #version { color: #c8c8c8; font-size: 12px; white-space: nowrap; cursor: pointer; }
+    #version:hover { color: #F7C449; text-decoration: underline; }
+    #whatsNew { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.5); }
+    #whatsNew[hidden] { display: none; }
+    #whatsNew .card { max-width: 640px; max-height: 80vh; overflow-y: auto; background: #262019; border: 1px solid #5a4a1c; border-left: 6px solid var(--accent); border-radius: 6px; padding: 22px 26px; line-height: 1.5; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6); }
+    #whatsNew h2 { margin: 0 0 12px; font-size: 17px; color: #f3d98b; }
+    #whatsNew ul { margin: 0; padding-left: 20px; }
+    #whatsNew li { margin: 8px 0; }
+    #whatsNew li b { color: #f3d98b; }
+    #whatsNew .foot { display: flex; justify-content: flex-end; margin-top: 16px; }
+    #whatsNew button { font: 600 12px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; background: #F7C449; color: #000; border: 0; border-radius: 5px; padding: 6px 16px; cursor: pointer; }
     header button#update { color: #ffb347; border-color: #8a5a1c; }
     #status.error { color: #ff7a7a; }
     .stage { position: relative; }
@@ -97,6 +107,7 @@
     <button id="toMixer" title="Go to LUNA's Mixer">Mixer</button>
     <button id="play" class="transport" title="Play or stop (Space). Plays from the playhead, or from the left edge of the screen if the playhead is off screen.">▶ Play</button>
     <button id="solo" title="Solo this track, to hear the comp on its own">Solo</button>
+    <button id="loop" title="Loop playback between LUNA's loop points (drag across the bar numbers to set them). With none set, loops the comp section under the playhead.">⟲ Loop</button>
     <button id="undo" title="Undo (Cmd+Z)" disabled>↶ Undo</button>
     <button id="redo" title="Redo (Shift+Cmd+Z)" disabled>↷ Redo</button>
     <label>Track <select id="track"></select></label>
@@ -113,6 +124,7 @@
     <span id="version"></span>
     <button id="update" hidden>Update</button>
   </header>
+  <div id="whatsNew" hidden><div class="card"><h2 id="wnTitle">What's new</h2><ul id="wnList"></ul><div class="foot"><button id="wnClose">Got it</button></div></div></div>
   <div id="notice"><span id="noticeText"></span><button id="noticeFix"></button><button id="noticeAlt" class="secondary"></button></div>
   <div id="tidyPanel" hidden>
     <div class="tidyHead">Tiny gaps and scraps, under 100 ms: usually left where a swipe stopped just short of a section, or just past one. For each, pick the take that fills it (or silence, for a scrap), or leave it. Apply makes your picks as one undo step; ones you leave stop being counted.</div>
@@ -132,7 +144,7 @@
   </div></div>
   <div id="top" class="stage"><canvas id="topCanvas"></canvas><div class="playhead" id="ph1" hidden></div><button id="raise" hidden title="SwipeComp is below newer takes in LUNA's playlist list. Move it to the top, and keep it there as you comp.">↑ Move to top</button></div>
   <div id="scroller"><div class="stage"><canvas id="takesCanvas"></canvas><div class="playhead" id="ph2" hidden></div><input id="rename" type="text" hidden spellcheck="false" autocomplete="off"></div><div id="empty"></div></div>
-  <footer>Space or ▶ Play plays and stops. Drag across a take to use it there. Drag a lit section's edge, or a seam in the comp, to move it. Fill gaps from fills the comp's silent gaps with one take. Tidy lists tiny gaps and scraps left by swipes. Snap uses LUNA's own grid. Click a take to switch the comp section under the pointer to it. Swipe across Silence (under the comp) to erase that stretch, or click it to erase the section above; Option-drag on a take does the same. Click a take's name to hear it alone, and Comp to hear the comp. Double-click a take's name to rename it. In a LUNA group with Edit on, the tracks comp only together, and only when each has the same number of takes; in a group without it, the page asks whether to comp the group or this track alone. Comping a group, the grouped tracks show below this track's takes: click one's name to show or hide its takes (swipe on them too), double-click it to work on that track. MIDI takes show their notes and comp the same way, with no crossfades. Click the ruler to move the playhead. LUNA's markers show above the bar numbers; click one to go there. Cmd+scroll zooms, sideways scroll moves along.</footer>
+  <footer>Space or ▶ Play plays and stops. Drag across a take to use it there. Drag a lit section's edge, or a seam in the comp, to move it. Fill gaps from fills the comp's silent gaps with one take. Tidy lists tiny gaps and scraps left by swipes. Snap uses LUNA's own grid. Click a take to switch the comp section under the pointer to it. Swipe across Silence (under the comp) to erase that stretch, or click it to erase the section above; Option-drag on a take does the same. Click a take's name to hear it alone, and Comp to hear the comp. Double-click a take's name to rename it. In a LUNA group with Edit on, the tracks comp only together, and only when each has the same number of takes; in a group without it, the page asks whether to comp the group or this track alone. Comping a group, the grouped tracks show below this track's takes: click one's name to show or hide its takes (swipe on them too), double-click it to work on that track. MIDI takes show their notes and comp the same way, with no crossfades. Click the ruler to move the playhead (while looping, the loop stays). Drag across the bar numbers to set a loop and start looping; drag its ends to change it, or its middle to move it. Loop turns looping on and off; with no loop set, it loops the comp section under the playhead. With looping off, a grey range on the bar numbers is still set: click it to clear it. LUNA's markers show above the bar numbers; click one to go there. Cmd+scroll zooms, sideways scroll moves along. Option-Cmd-] and Option-Cmd-[, as in LUNA, or Option+scroll over the lanes, make the waveforms taller or shorter (on this page only). Drag the lower edge of a take's name to make every take lane taller or shorter, or of SwipeComp's name for the comp row.</footer>
   <script src="vendor/luna.global.js"></script>
   <script src="logic.js"></script>
   <script src="main.js"></script>
